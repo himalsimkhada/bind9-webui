@@ -417,8 +417,12 @@ def api_record_add(name):
 
 @app.route("/api/zone/<name>/record/<int:idx>", methods=["DELETE"])
 def api_record_delete(name, idx):
+    # Optional {"expect": {"name", "type", "value"}}: the record the client saw
+    # at this index. The delete is refused if the zone changed since then.
+    data = request.get_json(silent=True) or {}
+    expect = data.get("expect") if isinstance(data, dict) else None
     try:
-        bm.remove_record(name, idx)
+        bm.remove_record(name, idx, expect=expect if isinstance(expect, dict) else None)
         return _ok(msg="Record removed")
     except Exception as e:
         return _err(e)

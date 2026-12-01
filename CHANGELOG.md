@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Safe record delete:** `DELETE /api/zone/<name>/record/<idx>` accepts an optional `{"expect": {"name", "type", "value"}}` body and refuses the delete if the record at that index is different (the zone changed since the client loaded it). Requests without a body behave as before.
 - Full-stack installer: DNS host port is configurable with `DNS_PORT` in `.env` (kept across re-runs); the installer pulls the latest images before starting, creates the external `bind-logs` volume, and no longer claims DNS is bound to 127.0.0.1.
 - CI: importing `bind_manager` no longer fails when `ZONE_DIR` can't be created (non-root runner), which had made every CI run fail during test collection.
 - **Record edits no longer lose data.** The zone parser now understands records without `IN`, TTL/class in either order, inherited owner names, `( … )` continuations, quoted strings and comments. Adding or deleting a record edits the file in place; bulk updates keep `$TTL`, SOA timers and per-record TTLs. Zones the editor can't represent faithfully (`$INCLUDE`, `$GENERATE`, multiple `$ORIGIN`) are refused instead of being rewritten.

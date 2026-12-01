@@ -284,3 +284,17 @@ def test_client_ip_from_trusted_proxy_uses_rightmost_untrusted_hop():
             "/", environ_base={"REMOTE_ADDR": "203.0.113.50"},
             headers={"X-Forwarded-For": "1.2.3.4"}):
         assert a._client_ip() == "203.0.113.50"
+
+
+def test_record_delete_passes_expect_to_backend(client, monkeypatch):
+    _login(client)
+    seen = {}
+    monkeypatch.setattr(a.bm, "remove_record",
+                        lambda zone, idx, expect=None: seen.update(zone=zone, idx=idx, expect=expect))
+    r = client.delete("/api/zone/example.com/record/3",
+                      json={"expect": {"name": "www", "type": "A", "value": "1.2.3.4"}})
+    assert r.status_code == 200
+    assert seen == {"zone": "example.com", "idx": 3,
+                    "expect": {"name": "www", "type": "A", "value": "1.2.3.4"}}
+    r = client.delete("/api/zone/example.com/record/1")  # old clients: no body
+    assert r.status_code == 200 and seen["expect"] is None

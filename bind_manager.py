@@ -826,8 +826,22 @@ def add_record(zone_name, name, rtype, value, ttl=None):
     return True
 
 
-def remove_record(zone_name, record_index):
-    """Delete one record line in place, leaving everything else untouched."""
+def _same_record(r, expect):
+    """Does parsed record r match what the client expects (name/type/value)?"""
+    def norm(v):
+        return " ".join(str(v or "").split())
+    return (norm(r["name"]).lower() == norm(expect.get("name")).lower()
+            and norm(r["type"]).upper() == norm(expect.get("type")).upper()
+            and norm(r["value"]) == norm(expect.get("value")))
+
+
+def remove_record(zone_name, record_index, expect=None):
+    """Delete one record line in place, leaving everything else untouched.
+
+    expect (optional): {"name", "type", "value"} of the record the caller saw
+    at record_index. If the record there is different (the file changed since
+    it was loaded), nothing is deleted.
+    """
     path = get_zone_path(zone_name)
     text = _read_file(path)
     z = _parse_zone(text)
@@ -835,9 +849,12 @@ def remove_record(zone_name, record_index):
     records = z["records"]
 
     if not isinstance(record_index, int) or record_index < 0 or record_index >= len(records):
-        raise RuntimeError("Invalid record index")
+        raise RuntimeError("Invalid record index (the zone may have changed; reload it and try again)")
 
     r = records[record_index]
+    if expect is not None and not _same_record(r, expect):
+        raise RuntimeError("The zone changed since you loaded it, so nothing was deleted. "
+                           "Reload the zone and try again.")
     start, end = r["_start"], r["_end"]
     new = text[:start] + text[end:]
     nxt = records[record_index + 1] if record_index + 1 < len(records) else None

@@ -542,3 +542,19 @@ def test_restore_failure_puts_original_files_back(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="all files were put back"):
         bm.restore_backup(_make_tarball({"bind-config/named.conf": "BROKEN"}))
     assert conf.read_text() == "ORIGINAL\n"
+
+
+# ── Safe record delete (expect check) ───────────────────────────────────────
+
+def test_remove_record_with_matching_expect_deletes(zone_env):
+    bm.remove_record("example.com", 2, expect={"name": "ns1", "type": "a", "value": "10.0.0.1"})
+    records, _ = bm.parse_zone_records(zone_env.read_text())
+    assert ("ns1", "A") not in [(r["name"], r["type"]) for r in records]
+
+
+def test_remove_record_refuses_when_zone_changed(zone_env):
+    before = zone_env.read_text()
+    with pytest.raises(RuntimeError, match="changed since you loaded it"):
+        bm.remove_record("example.com", 2, expect={"name": "www", "type": "A", "value": "10.0.0.3"})
+    assert zone_env.read_text() == before
+    assert not zone_env.reloads
