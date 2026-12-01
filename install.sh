@@ -446,9 +446,11 @@ harden_bind_volume() {
   # Runs on every install, so volumes seeded by older releases are fixed too:
   #  - generate a per-install rndc key if missing or still the leaked one
   #  - restrict the rndc controls allow-list (older configs used 'any')
-  info "Checking rndc key and control channel in bind9-vol"
+  #  - stop being an open resolver: limit recursion to private networks
+  info "Checking rndc key, control channel and recursion in bind9-vol"
   docker run --rm --entrypoint sh \
     -e LEAKED="$LEAKED_RNDC_SECRET_SHA256" \
+    -e NETS="127.0.0.0/8; ::1; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16; fc00::/7;" \
     -v bind9-vol:/etc/bind \
     internetsystemsconsortium/bind9:9.18 -c '
       set -e
@@ -468,6 +470,19 @@ harden_bind_volume() {
       if grep -Eq "allow[[:space:]]*\{[[:space:]]*any;[[:space:]]*\}[[:space:]]*keys" "$conf"; then
         sed -i -E "s/allow[[:space:]]*\{[[:space:]]*any;[[:space:]]*\}[[:space:]]*keys/allow { 127.0.0.1; ::1; 10.0.0.0\/8; 172.16.0.0\/12; 192.168.0.0\/16; } keys/" "$conf"
         echo "    restricted rndc controls allow-list to loopback + private networks"
+      fi
+      opts=/etc/bind/named.conf.options
+      if [ -f "$opts" ] && ! grep -Eq "allow-recursion|recursion[[:space:]]+no" "$opts"; then
+        cp "$opts" /tmp/options.bak
+        # Insert right after the first "options {" line (portable awk, no GNU sed needed).
+        awk -v n="$NETS" "{ print } !done && /^[ \t]*options[ \t]*[{]/ { print \"    allow-recursion { \" n \" };\"; print \"    allow-query-cache { \" n \" };\"; done = 1 }" /tmp/options.bak > /tmp/options.new
+        cat /tmp/options.new > "$opts"
+        if named-checkconf "$conf" >/dev/null 2>&1; then
+          echo "    limited recursion to loopback + private networks (no open resolver)"
+        else
+          cp /tmp/options.bak "$opts"
+          echo "    WARNING: could not add allow-recursion automatically; add it to named.conf.options by hand"
+        fi
       fi
     ' || die "Could not prepare the rndc key in bind9-vol"
   ok "rndc key is unique to this install"

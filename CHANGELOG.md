@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **rndc key no longer ships in the repo.** `install.sh` generates a unique key in `bind9-vol` and replaces the previously committed key on existing installs. Anyone running an older full-stack install should re-run `install.sh`.
 - rndc `controls` in the Docker BIND config now allow only loopback + private networks (was `any`), and the published rndc port is bound to `127.0.0.1:9353`.
 - **Shell injection fixed:** all commands run as argument lists without a shell. Zone file paths from `named.conf.local` are confined to the BIND directories for reads, writes and deletes; restore rejects unsafe archive names; `dig` rejects arguments that look like options; `add_zone` validates the zone name and type.
+- **No more open resolver:** the Docker BIND config limits recursion and cached answers to loopback + private networks (zones you host are still answered for everyone). `install.sh` adds `allow-recursion` / `allow-query-cache` to existing `bind9-vol` configs and reverts if `named-checkconf` rejects the result.
 - **Auth hardening:** no hard-coded `SECRET_KEY` fallback (a random key is used instead); with no `WEBUI_PASSWORD` the API now returns 503 unless `ALLOW_NO_AUTH=true`; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES` and read right to left, so it can't be spoofed to dodge the login lockout; constant-time password comparison.
 
 ### Fixed

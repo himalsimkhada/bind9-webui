@@ -2,8 +2,16 @@
 options {
     directory "/var/cache/bind";
 
-    recursion yes;
+    // Authoritative answers for your own zones go to anyone...
     allow-query { any; };
+
+    // ...but recursion (looking up other domains) and cached answers only
+    // for private networks, so the server can't be abused as an open
+    // resolver for DNS amplification. Add your own ranges here if clients
+    // reach this server from other addresses (e.g. 100.64.0.0/10 for a VPN).
+    recursion yes;
+    allow-recursion { 127.0.0.0/8; ::1; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16; fc00::/7; };
+    allow-query-cache { 127.0.0.0/8; ::1; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16; fc00::/7; };
     dnssec-validation auto;
 
     listen-on port 53 { any; };

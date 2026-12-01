@@ -268,6 +268,7 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 - Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
 - Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block).
 - rndc control channel is locked to loopback + private Docker subnets when the installer configures TCP.
+- The Docker BIND config answers its own zones for anyone but only recurses for loopback and private networks (`allow-recursion` / `allow-query-cache`), so it is not an open resolver. `install.sh` adds this to existing installs. If clients reach the server from other ranges (e.g. a VPN on `100.64.0.0/10`), add them to both lists in `named.conf.options`.
 - Restore writes go through the same validation gates BIND itself uses (`named-checkconf` / `named-checkzone`).
 - `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth.
 - No command runs through a shell; zone file paths are confined to the BIND directories (`BIND_CONF_DIR`, `ZONE_DIR`, `/var/cache/bind`, `/var/lib/bind`, `/var/named`), and zone names, restore archive names and `dig` arguments are validated.
