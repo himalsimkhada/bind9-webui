@@ -12,10 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - rndc `controls` in the Docker BIND config now allow only loopback + private networks (was `any`), and the published rndc port is bound to `127.0.0.1:9353`.
 - **Shell injection fixed:** all commands run as argument lists without a shell. Zone file paths from `named.conf.local` are confined to the BIND directories for reads, writes and deletes; restore rejects unsafe archive names; `dig` rejects arguments that look like options; `add_zone` validates the zone name and type.
 - **No more open resolver:** the Docker BIND config limits recursion and cached answers to loopback + private networks (zones you host are still answered for everyone). `install.sh` adds `allow-recursion` / `allow-query-cache` to existing `bind9-vol` configs and reverts if `named-checkconf` rejects the result.
+- **Upload limits:** requests are capped at `MAX_UPLOAD_MB` (32 MB, JSON 413 above it) and a restore refuses archives that unpack past `RESTORE_MAX_MB` (200 MB) or `RESTORE_MAX_FILES` (5000 entries).
 - **Auth hardening:** no hard-coded `SECRET_KEY` fallback (a random key is used instead); with no `WEBUI_PASSWORD` the API now returns 503 unless `ALLOW_NO_AUTH=true`; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES` and read right to left, so it can't be spoofed to dodge the login lockout; constant-time password comparison.
 
 ### Fixed
 
+- **Map hosts:** IPv6 addresses now create `AAAA` records (they used to create invalid `A` records), IPs are validated properly, and each zone is saved and BIND reloaded once per batch instead of once per host. If a zone's batch fails validation, that zone is left unchanged and its lines are reported as errors.
 - **Safe record delete:** `DELETE /api/zone/<name>/record/<idx>` accepts an optional `{"expect": {"name", "type", "value"}}` body and refuses the delete if the record at that index is different (the zone changed since the client loaded it). Requests without a body behave as before.
 - Full-stack installer: DNS host port is configurable with `DNS_PORT` in `.env` (kept across re-runs); the installer pulls the latest images before starting, creates the external `bind-logs` volume, and no longer claims DNS is bound to 127.0.0.1.
 - CI: importing `bind_manager` no longer fails when `ZONE_DIR` can't be created (non-root runner), which had made every CI run fail during test collection.

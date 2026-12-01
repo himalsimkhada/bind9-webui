@@ -1,4 +1,5 @@
 import io
+import ipaddress
 import os
 import re
 import subprocess
@@ -13,6 +14,9 @@ NAMED_CONF_OPTIONS = f"{BIND_CONF_DIR}/named.conf.options"
 NAMED_CONF_LOCAL = f"{BIND_CONF_DIR}/named.conf.local"
 NAMED_CONF_DEFAULT_ZONES = f"{BIND_CONF_DIR}/named.conf.default-zones"
 ZONE_CACHE_DIR = "/var/cache/bind"
+# Limits on what a restore may unpack (guards against gzip bombs).
+RESTORE_MAX_BYTES = int(os.environ.get("RESTORE_MAX_MB", "200")) * 1024 * 1024
+RESTORE_MAX_FILES = int(os.environ.get("RESTORE_MAX_FILES", "5000"))
 # Where zone data files (db.<zone>) are written. Defaults to BIND_CONF_DIR for
 # bare-metal; override to a shared writable volume in Docker (ZONE_DIR).
 ZONE_DIR = os.environ.get("ZONE_DIR", BIND_CONF_DIR)
@@ -826,6 +830,26 @@ def add_record(zone_name, name, rtype, value, ttl=None):
     return True
 
 
+def add_records(zone_name, records):
+    """Append several records with one validation, one write and one reload.
+
+    All or nothing: if the resulting zone fails named-checkzone, nothing is saved.
+    """
+    path = get_zone_path(zone_name)
+    text = _read_file(path)
+    z = _parse_zone(text)
+    _require_structured(z, zone_name)
+    clean = _clean_records(records)
+    if not clean:
+        return 0
+    if text and not text.endswith("\n"):
+        text += "\n"
+    default_ttl = z["default_ttl"] or 3600
+    text += "".join(_record_line(r, default_ttl) + "\n" for r in clean)
+    _save_zone(zone_name, path, _bump_serial(text))
+    return len(clean)
+
+
 def _same_record(r, expect):
     """Does parsed record r match what the client expects (name/type/value)?"""
     def norm(v):
@@ -880,6 +904,11 @@ def _find_zone_for_host(host, zone_names):
 
 
 def map_hosts(text):
+    """Create A/AAAA records from hosts-file lines ("IP name [name...]").
+
+    Records are grouped per zone and each zone is saved (and BIND reloaded)
+    once. A zone whose batch fails validation gets nothing; others still save.
+    """
     zones = get_zones()
     zone_names = set(z["name"] for z in zones)
     results = []
@@ -889,6 +918,7 @@ def map_hosts(text):
     duplicate_skips = 0
     bad_lines = 0
     created_count = 0
+    pending = {}  # zone -> [(record, result dict)]
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -902,10 +932,14 @@ def map_hosts(text):
         ip = parts[0]
         hosts = parts[1:]
 
-        if not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', ip) and not re.match(r'^[0-9a-fA-F:]+$', ip):
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
             bad_lines += 1
             results.append({"type": "SKIP", "line": line, "message": f"unrecognized IP: {ip}"})
             continue
+        rtype = "AAAA" if addr.version == 6 else "A"
+        ip = str(addr)
 
         for host in hosts:
             zone, name = _find_zone_for_host(host, zone_names)
@@ -923,14 +957,18 @@ def map_hosts(text):
                 continue
             created_hosts.add(key)
 
-            try:
-                add_record(zone, name, "A", ip)
-                created_count += 1
-                results.append({"type": "ADD", "zone": zone, "host": host, "name": name, "ip": ip,
-                                "message": f"A record {host} -> {ip} (zone {zone}, name {name})"})
-            except Exception as e:
-                results.append({"type": "ERROR", "zone": zone, "host": host, "ip": ip,
-                                "message": str(e)})
+            res = {"type": "ADD", "zone": zone, "host": host, "name": name, "ip": ip,
+                   "message": f"{rtype} record {host} -> {ip} (zone {zone}, name {name})"}
+            pending.setdefault(zone, []).append(({"name": name, "type": rtype, "value": ip}, res))
+            results.append(res)
+
+    for zone, items in pending.items():
+        try:
+            created_count += add_records(zone, [rec for rec, _ in items])
+        except Exception as e:
+            for _, res in items:
+                res["type"] = "ERROR"
+                res["message"] = f"zone {zone} not changed: {e}"
 
     return {
         "results": results,
@@ -1137,12 +1175,21 @@ def _restore_zone_path(basename):
 def restore_backup(data):
     """Restore config + zone files from a backup tarball, validating before/after."""
     member_data = {}
+    total = 0
+    count = 0
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        for member in tf.getmembers():
+        for member in tf:
+            count += 1
+            if count > RESTORE_MAX_FILES:
+                raise RuntimeError(f"Backup has more than {RESTORE_MAX_FILES} entries, refusing to restore")
             if not member.isfile():
                 continue
+            total += member.size
+            if total > RESTORE_MAX_BYTES:
+                raise RuntimeError(f"Backup unpacks to more than {RESTORE_MAX_BYTES // (1024 * 1024)} MB, "
+                                   "refusing to restore")
             name = member.name.replace("\\", "/")
-            member_data[name] = tf.extractfile(member).read()
+            member_data[name] = tf.extractfile(member).read(member.size)
 
     if not any(n.endswith("/named.conf") for n in member_data):
         raise RuntimeError("Backup does not contain a named.conf — refusing to restore")

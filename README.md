@@ -16,7 +16,7 @@
 
 ### The API backend that powers your BIND9 management dashboard
 
-**A lightweight, dependency-free API service** that manages BIND9 (`named`) exactly like you do from the shell — zero rebuilding, zero reconfiguration, no database, ~32 MB RAM.
+**A lightweight API service (one dependency: Flask)** that manages BIND9 (`named`) exactly like you do from the shell — zero rebuilding, zero reconfiguration, no database, ~32 MB RAM.
 
 <!-- badges (static, no network lookups) -->
 ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
@@ -38,10 +38,9 @@ facade at `bind=http://…:5000` and you get the full BIND9 admin UI.
 
 ## Install — one line
 
-Copy-paste this. No cloning, no setup — the installer creates a `bind9-webui`
-directory under the directory you run it from (project lives at
-`./bind9-webui`), fetches the compose file (saved as `docker-compose.yml`) for
-the deployment you pick, then deploys:
+Copy-paste this. No cloning: the installer creates a `bind9-webui` folder in
+the directory you run it from (`./bind9-webui`), downloads the compose file for
+the deployment you pick (saved there as `docker-compose.yml`), then deploys:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main/install.sh | bash
@@ -61,6 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main/inst
 - [Deployment options](#deployment-options)
   - [1. Full Docker stack](#option-1--full-docker-stack)
   - [2. Host BIND + Docker](#option-2--host-bind--docker)
+  - [Without Docker](#without-docker)
 - [Configuration](#configuration)
 - [Security notes](#security-notes)
 - [API reference](#api-reference)
@@ -93,7 +93,7 @@ stays yours; the dashboard just makes it pleasant.
 | **Zone management** | List, create, detail (records + SOA + raw file), edit records, raw zone-file save, delete — full CRUD API. |
 | **Add-zone validation** | `/api/zone/preview` builds a zone file client-side (Simple wizard) and `/api/zone` validates raw bodies with `named-checkzone` before writing. |
 | **Record operations** | Add single records, delete by index, or bulk-update a zone's records. Adding and deleting edit the file in place, so comments and formatting are kept; every change bumps the SOA serial (`YYYYMMDDnn`). Zones using `$INCLUDE`, `$GENERATE` or more than one `$ORIGIN` are refused by the record editor (`structured_edit: false` in the zone detail) and must be edited in the raw editor. |
-| **Host Mapper** | `/api/map-hosts` turns `IP host1 host2 …` lines into A records across matching zones, with duplicate / missing-zone reporting. |
+| **Host Mapper** | `/api/map-hosts` turns `IP host1 host2 …` lines into A records (AAAA for IPv6) across matching zones, with duplicate / missing-zone reporting. Each zone is saved and reloaded once per batch. |
 | **Source control** | Move zones (`/api/zone/<name>/source`) between `named.conf.local` and `named.conf.default-zones`; the API respects the protected flag on built-in system zones. |
 | **Config editor** | Read/write `named.conf`, `named.conf.options`, `named.conf.local`, `named.conf.default-zones` with full comment preservation. |
 | **Validation** | Every zone change is checked with `named-checkzone` before it is written; config saves are rolled back if they make `named-checkconf` fail. Also available on demand. |
@@ -109,8 +109,8 @@ stays yours; the dashboard just makes it pleasant.
 
 ## Quick start
 
-Install in one command — the installer writes the project into the directory you
-run it from and saves the compose file (of the mode you pick) as
+Install in one command — the installer creates `./bind9-webui` in the directory
+you run it from and saves the compose file (of the mode you pick) there as
 `docker-compose.yml`, no repo clone:
 
 ```bash
@@ -118,7 +118,7 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main/inst
 ```
 
 Headless/scripted runs (no terminal) can skip the prompts with env vars —
-`BIND9_MODE` (1 or 2), `TARGET_DIR` (default: current dir), `WEBUI_PASSWORD`:
+`BIND9_MODE` (1 or 2), `TARGET_DIR` (default: `./bind9-webui`), `WEBUI_PASSWORD`:
 
 ```bash
 BIND9_MODE=1 WEBUI_PASSWORD='your-password' \
@@ -157,9 +157,11 @@ The API ends up on **port 5000**. To get the dashboard, point the
 
 ## Requirements
 
-- Linux with BIND9 installed (`apt install bind9 bind9-dnsutils`)
+- Linux with Docker and the compose plugin (the installer offers to install them)
+- **Full Docker stack:** nothing else — BIND runs in its own container
+- **Host BIND + Docker:** BIND9 installed on the host
+  (`apt install bind9 bind9-dnsutils` / `dnf install bind bind-utils`)
 - `sudo` access (for `rndc` and named config files)
-- Docker is **optional** — needed only for the containerized deployments
 
 Supported distros: Debian/Ubuntu (apt), RHEL/Fedora (dnf), Arch (pacman).
 
@@ -170,8 +172,8 @@ Supported distros: Debian/Ubuntu (apt), RHEL/Fedora (dnf), Arch (pacman).
 The API runs against **either** a bare-metal BIND or a BIND container,
 **without code changes** — it talks to `named` through whichever transport you configure:
 
-- **Local (bare-metal):** `rndc` over the local UNIX control socket, reading/writing `/etc/bind/`.
-- **Remote (container or host over network):** `rndc` over TCP 953 with a shared `rndc.key`.
+- **Local (bare-metal):** plain `rndc` against the local `named` (its default control channel, `127.0.0.1:953`), reading/writing `/etc/bind/`.
+- **Remote (container or host over network):** `rndc -s <host> -p <port>` over TCP with a shared `rndc.key` (`RNDC_HOST` / `RNDC_PORT`).
 
 | Option | What runs where | When to pick it |
 |---|---|---|
@@ -208,7 +210,10 @@ Run only the API image and point it at BIND that already runs on the host (or el
 The installer detects your OS and BIND config dir (`/etc/bind` on Debian/Ubuntu, `/etc/named` on RHEL/Arch), verifies BIND, adds a **restricted** rndc `controls` block, adds a file logging channel, writes `.env`, then `docker compose up -d`. Manually:
 
 ```bash
-cp .env.example .env    # RNDC_HOST defaults to host.docker.internal
+cp .env.example .env
+# edit .env: set WEBUI_PASSWORD (same as the webui facade) and a random
+# SECRET_KEY (openssl rand -hex 32); RNDC_HOST defaults to host.docker.internal
+chmod 600 .env
 docker compose up -d
 ```
 
@@ -234,6 +239,20 @@ logging {
 };
 ```
 
+### Without Docker
+
+The installer only sets up the two Docker modes. To run the API straight on a
+BIND host, use a venv and the bundled unit file (replace `__DIR__` with the
+checkout path; it reads `/etc/bind9-webui.env`):
+
+```bash
+python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
+printf 'WEBUI_PASSWORD=%s\nSECRET_KEY=%s\n' 'your-password' "$(openssl rand -hex 32)" | sudo tee /etc/bind9-webui.env
+sudo chmod 600 /etc/bind9-webui.env
+sed "s|__DIR__|$PWD|g" bind9-webui.service | sudo tee /etc/systemd/system/bind9-webui.service
+sudo systemctl daemon-reload && sudo systemctl enable --now bind9-webui
+```
+
 ---
 
 ## Configuration
@@ -253,6 +272,8 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 | `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
 | `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
 | `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for login lockout |
+| `MAX_UPLOAD_MB` | `32` | Largest request body accepted (restore uploads); bigger ones get a 413 |
+| `RESTORE_MAX_MB` / `RESTORE_MAX_FILES` | `200` / `5000` | Limits on what a restore may unpack (gzip-bomb guard) |
 | `SERVICE_NAME` | `bind9-webui` | Label on exported metrics |
 
 > **Access protection:** set `WEBUI_PASSWORD` to require a password. The facade
@@ -265,6 +286,9 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 
 ## Security notes
 
+- **Firewall the API port.** Port 5000 is published on every interface by
+  default. Allow only the machine running the webui facade. Anyone who gets in
+  controls your DNS.
 - Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
 - Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block).
 - rndc control channel is locked to loopback + private Docker subnets when the installer configures TCP.
@@ -295,7 +319,7 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 | POST | `/api/zone/<name>/record` | Add record |
 | DELETE | `/api/zone/<name>/record/<idx>` | Remove record |
 | POST | `/api/zone/<name>/source` | Move zone between config files |
-| POST | `/api/map-hosts` | Bulk-create A records from `IP host...` lines |
+| POST | `/api/map-hosts` | Bulk-create A/AAAA records from `IP host...` lines |
 | GET | `/api/config/files` | List editable config files |
 | GET | `/api/config/file/<name>` | Read config file |
 | PUT | `/api/config/file/<name>` | Update config file |
@@ -341,22 +365,22 @@ bind9-webui/
 ├── Dockerfile              # Container image (API only)
 ├── docker-compose.yml      # API container managing host/remote BIND over TCP rndc
 ├── docker-compose-w-bind9.yml  # Full stack: BIND9 container + API
-├── docker/bind/            # Config/rndc.key shared with the BIND container
+├── docker/bind/            # Starter BIND config seeded into bind9-vol (rndc.key is generated at install)
 ├── install.sh              # one-shot installer (fetch-based, --check safe)
-└── bind9-webui.service     # Systemd unit file
+└── bind9-webui.service     # Systemd unit for running without Docker
 ```
 
 ## How it works
 
 The API talks to BIND through the exact same tools an admin does:
 
-- **`rndc`** — server control (status, reload, flush, stats, querylog); local UNIX socket on bare-metal, TCP 953 toward a container/remote BIND
+- **`rndc`** — server control (status, reload, flush, stats, querylog); the local default channel on bare metal, `-s <host> -p <port>` toward a container/remote BIND
 - **Config files** — reads/writes `named.conf.local`, zone files under `/etc/bind` (or `/etc/named`)
 - **`named-checkconf` / `named-checkzone`** — validation before writes land
 - **`journalctl` / log file** — log viewing (containers tail `LOG_FILE`)
 
-Transport is chosen from the environment: as a systemd service it uses the local
-socket; inside a container it uses `RNDC_HOST` over TCP. No database. No magic.
+Transport is chosen from the environment: with `RNDC_HOST` unset it talks to the
+local `named`; set (as in the containers) it uses that host over TCP. No database. No magic.
 The **[webui facade](https://github.com/himalsimkhada/webui)** holds the session
 with this API (shared `WEBUI_PASSWORD`), proxies every dashboard call, and
 renders the BIND9 management UI in the browser.

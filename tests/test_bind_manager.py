@@ -73,13 +73,23 @@ def test_find_zone_for_host(host, zones, expected):
     assert bm._find_zone_for_host(host, zones) == expected
 
 
+def _capture_add_records(monkeypatch):
+    added, calls = [], []
+
+    def fake(zone, records):
+        calls.append(zone)
+        added.extend((zone, r["name"], r["type"], r["value"]) for r in records)
+        return len(records)
+    monkeypatch.setattr(bm, "add_records", fake)
+    return added, calls
+
+
 def test_map_hosts(monkeypatch):
     monkeypatch.setattr(bm, "get_zones", lambda: [
         {"name": "example.com"},
         {"name": "himal.com"},
     ])
-    added = []
-    monkeypatch.setattr(bm, "add_record", lambda zone, name, rtype, value: added.append((zone, name, value)))
+    added, calls = _capture_add_records(monkeypatch)
 
     res = bm.map_hosts("10.1.1.1 www.example.com api.example.com\n"
                        "10.1.1.2 foo.unknown.net\n"
@@ -91,17 +101,56 @@ def test_map_hosts(monkeypatch):
     assert s["bad_lines"] == 0
     assert s["missing_zones"] == 1    # foo.unknown.net
     assert "foo.unknown.net" in s["missing_zone_names"]
-    assert ("example.com", "www", "10.1.1.1") in added
-    assert ("example.com", "@", "10.2.2.2") in added
+    assert ("example.com", "www", "A", "10.1.1.1") in added
+    assert ("example.com", "@", "A", "10.2.2.2") in added
+    assert calls == ["example.com"]   # one save (and reload) per zone
 
 
 def test_map_hosts_duplicate_skip(monkeypatch):
     monkeypatch.setattr(bm, "get_zones", lambda: [{"name": "example.com"}])
-    added = []
-    monkeypatch.setattr(bm, "add_record", lambda zone, name, rtype, value: added.append(1))
+    added, _ = _capture_add_records(monkeypatch)
     res = bm.map_hosts("10.1.1.1 www.example.com\n10.1.1.1 www.example.com\n")
     assert res["summary"]["created"] == 1
     assert res["summary"]["duplicates_skipped"] == 1
+
+
+def test_map_hosts_ipv6_gets_aaaa_and_bad_ips_skip(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [{"name": "example.com"}])
+    added, _ = _capture_add_records(monkeypatch)
+    res = bm.map_hosts("2001:DB8::1 v6.example.com\n"
+                       "999.1.1.1 bad.example.com\n"
+                       "::: worse.example.com\n")
+    assert added == [("example.com", "v6", "AAAA", "2001:db8::1")]
+    assert res["summary"]["bad_lines"] == 2
+
+
+def test_map_hosts_failed_zone_reports_errors_others_save(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [{"name": "a.com"}, {"name": "b.com"}])
+
+    def fake(zone, records):
+        if zone == "a.com":
+            raise RuntimeError("Zone file invalid")
+        return len(records)
+    monkeypatch.setattr(bm, "add_records", fake)
+    res = bm.map_hosts("10.0.0.1 x.a.com y.b.com\n")
+    by_host = {r["host"]: r for r in res["results"]}
+    assert by_host["x.a.com"]["type"] == "ERROR"
+    assert by_host["y.b.com"]["type"] == "ADD"
+    assert res["summary"]["created"] == 1
+
+
+def test_add_records_saves_once(monkeypatch, tmp_path):
+    zone = tmp_path / "db.example.com"
+    zone.write_text("$TTL 3600\n"
+                    "@ IN SOA ns1.example.com. admin.example.com. ( 2024010101 3600 600 86400 3600 )\n"
+                    "@ IN NS ns1.example.com.\n")
+    monkeypatch.setattr(bm, "get_zone_path", lambda z: str(zone))
+    saves = []
+    monkeypatch.setattr(bm, "_save_zone", lambda z, p, c: saves.append(c))
+    n = bm.add_records("example.com", [{"name": "a", "type": "A", "value": "10.0.0.1"},
+                                       {"name": "b", "type": "AAAA", "value": "2001:db8::2"}])
+    assert n == 2 and len(saves) == 1
+    assert "10.0.0.1" in saves[0] and "2001:db8::2" in saves[0]
 
 
 # ── Backup / Restore ────────────────────────────────────────────────────
@@ -181,6 +230,22 @@ def test_restore_rolls_back_on_bad_config(monkeypatch, tmp_path):
     bad = _make_tarball({"bind-config/named.conf": "new-content"})
     with pytest.raises(RuntimeError, match="named-checkconf"):
         bm.restore_backup(bad)
+
+
+def test_restore_refuses_oversized_unpack(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [])
+    monkeypatch.setattr(bm, "RESTORE_MAX_BYTES", 100)
+    big = _make_tarball({"bind-config/named.conf": "x" * 200})
+    with pytest.raises(RuntimeError, match="unpacks to more than"):
+        bm.restore_backup(big)
+
+
+def test_restore_refuses_too_many_entries(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [])
+    monkeypatch.setattr(bm, "RESTORE_MAX_FILES", 2)
+    many = _make_tarball({f"f{i}": "x" for i in range(5)})
+    with pytest.raises(RuntimeError, match="more than 2 entries"):
+        bm.restore_backup(many)
 
 
 def test_restore_rejects_tarball_without_named_conf(monkeypatch, tmp_path):

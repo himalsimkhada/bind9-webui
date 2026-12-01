@@ -117,6 +117,15 @@ def test_restore_calls_backend(client, monkeypatch):
     assert calls["data"] == b"PK-data"
 
 
+def test_restore_too_large_is_json_413(client, monkeypatch):
+    _login(client)
+    monkeypatch.setitem(a.app.config, "MAX_CONTENT_LENGTH", 1024)
+    r = client.post("/api/restore", data={"file": (io.BytesIO(b"x" * 4096), "backup.tar.gz")},
+                    content_type="multipart/form-data")
+    assert r.status_code == 413
+    assert r.get_json()["ok"] is False
+
+
 def test_restore_missing_file(client):
     _login(client)
     r = client.post("/api/restore", data={}, content_type="multipart/form-data")
