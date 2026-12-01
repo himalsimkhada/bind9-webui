@@ -182,12 +182,12 @@ The API runs against **either** a bare-metal BIND or a BIND container,
 
 Two containers, one command: the official `internetsystemsconsortium/bind9` image and this project's API (port 5000). Both mount the same named volume `bind9-vol` at `/etc/bind` (the whole BIND config in one place); on first install, `install.sh` seeds it from `./docker/bind/` (and creates the shared `/etc/bind/zones` for user zones). The API drives BIND over `rndc -s bind9 -p 953`; logs live in the `bind-logs` named volume at `/var/log/bind`.
 
-> **Ports:** DNS is published on host **127.0.0.1:5353** (TCP/UDP, mapped to the
-> container's 53) and rndc on **127.0.0.1:9353** — non-default ports so the
-> stack never collides with systemd-resolved (53) or a host `named` (953). To
-> serve DNS at the standard port, edit the `ports:` block in
-> `docker-compose.yml` and map `53:53/udp` + `53:53/tcp`. To publish on
-> the LAN, use your machine's IP instead of `127.0.0.1`.
+> **Ports:** DNS is published on host port **5353** on all interfaces
+> (TCP/UDP, mapped to the container's 53), so it never collides with
+> systemd-resolved on 53. rndc is published on **127.0.0.1:9353** only.
+> To serve DNS on the standard port, set `DNS_PORT=53` in `.env` (or run the
+> installer with `DNS_PORT=53`); the installer keeps the value on re-runs, so
+> there is no need to edit `docker-compose.yml`.
 
 ```bash
 docker compose -f docker-compose.yml up -d

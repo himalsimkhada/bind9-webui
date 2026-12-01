@@ -20,12 +20,12 @@ services:
     container_name: bind9
     restart: unless-stopped
     ports:
-      # DNS + rndc are published on non-default host ports (5353 / 9353) so
-      # nothing on the host collides with them (systemd-resolved already holds
-      # 53, and 953 is the classic rndc port). To serve DNS on the standard
-      # port 53 instead, map "53:53/udp" and "53:53/tcp" here.
-      - "5353:53/udp"
-      - "5353:53/tcp"
+      # DNS host port. Defaults to 5353 so nothing on the host collides with it
+      # (systemd-resolved often holds 53). To serve DNS on the standard port,
+      # set DNS_PORT=53 in .env (install.sh keeps it across re-runs) rather
+      # than editing this file.
+      - "${DNS_PORT:-5353}:53/udp"
+      - "${DNS_PORT:-5353}:53/tcp"
       # rndc control channel, host loopback only. The web-UI container reaches
       # it over the compose network (bind9:953) and does not need this mapping.
       - "127.0.0.1:9353:953"

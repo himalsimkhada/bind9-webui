@@ -433,6 +433,8 @@ seed_bind_volume() {
   else
     ok "bind9-vol already initialized"
   fi
+  # The compose file declares bind-logs as external, so it must exist first.
+  docker volume inspect bind-logs >/dev/null 2>&1 || docker volume create bind-logs >/dev/null
   harden_bind_volume
 }
 
@@ -477,11 +479,23 @@ mode_docker_full() {
   ensure_docker
   seed_bind_volume
   ask_password
+  # DNS host port: environment > existing .env > 5353 default. Kept in .env so
+  # re-running the installer never silently moves DNS off the chosen port.
+  if [ -z "${DNS_PORT:-}" ] && [ -f "$DIR/.env" ]; then
+    DNS_PORT="$(sed -n 's/^DNS_PORT=//p' "$DIR/.env" | tail -n1)"
+  fi
+  DNS_PORT="${DNS_PORT:-5353}"
+  case "$DNS_PORT" in
+    ''|*[!0-9]*) die "DNS_PORT must be a port number (got '$DNS_PORT')";;
+  esac
   write_env_file <<EOF
 WEBUI_PASSWORD=$WEBUI_PASSWORD
 SECRET_KEY=$SECRET_KEY
+DNS_PORT=$DNS_PORT
 EOF
-  info "Starting containers (pulls the API image on first run)"
+  info "Pulling the latest images"
+  docker compose -f docker-compose.yml pull || warn "Could not pull images; using the ones already present"
+  info "Starting containers"
   # Brings the project down first so the per-project network is recreated
   # fresh: reusing a stale network can crash-loop the BIND container (it dies
   # shortly after start, before named even opens its log).
@@ -491,7 +505,7 @@ EOF
   docker rm -f bind9 bind9-webui >/dev/null 2>&1 || true
   docker compose -f docker-compose.yml up -d
   ok "Deployed. API at http://localhost:5000 (UI lives in the webui facade)"
-  ok "DNS is published on host 127.0.0.1:5353 (rndc on 127.0.0.1:9353)"
+  ok "DNS is published on host port $DNS_PORT, all interfaces (rndc on 127.0.0.1:9353)"
 
   offer_webui_portal
 }

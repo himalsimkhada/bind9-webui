@@ -17,7 +17,11 @@ ZONE_CACHE_DIR = "/var/cache/bind"
 # bare-metal; override to a shared writable volume in Docker (ZONE_DIR).
 ZONE_DIR = os.environ.get("ZONE_DIR", BIND_CONF_DIR)
 # Ensure the zone-data directory exists (fresh shared volumes start without it).
-os.makedirs(ZONE_DIR, exist_ok=True)
+# Best effort: without permission (non-root, CI, tests) importing must not fail.
+try:
+    os.makedirs(ZONE_DIR, exist_ok=True)
+except OSError:
+    pass
 RNDCTIMEOUT = 5
 
 _IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
