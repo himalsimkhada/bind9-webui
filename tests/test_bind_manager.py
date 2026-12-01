@@ -303,3 +303,242 @@ def test_add_zone_rejects_bad_name_and_type(monkeypatch):
         bm.add_zone('x"; }; include "/etc/shadow')
     with pytest.raises(RuntimeError, match="Invalid zone type"):
         bm.add_zone("ok.com", zone_type="master; also-notify")
+
+
+# ── Lossless zone parsing / editing (issue 4) ──────────────────────────────
+
+TRICKY_ZONE = """$TTL 1h
+$ORIGIN example.com.
+; primary zone for example.com
+example.com. 7200 IN SOA ns1.example.com. host\\.master.example.com. (
+        2026010105 ; serial
+        3600 900 604800 300 )
+@       IN NS ns1           ; nameserver
+        IN NS ns2
+ns1     A 10.0.0.1
+ns2     300 IN A 10.0.0.2
+www     IN 600 A 10.0.0.3
+txt     IN TXT "v=spf1 -all; with semicolon" "second part"
+mail    IN MX ( 10
+                mail.example.com. )
+"""
+
+
+def test_parser_keeps_every_record():
+    records, soa = bm.parse_zone_records(TRICKY_ZONE)
+    got = [(r["name"], r["type"], r["value"], r["ttl"]) for r in records]
+    assert got == [
+        ("@", "NS", "ns1", 3600),
+        ("@", "NS", "ns2", 3600),          # inherited owner
+        ("ns1", "A", "10.0.0.1", 3600),    # no class
+        ("ns2", "A", "10.0.0.2", 300),
+        ("www", "A", "10.0.0.3", 600),     # class before TTL
+        ("txt", "TXT", '"v=spf1 -all; with semicolon" "second part"', 3600),
+        ("mail", "MX", "10 mail.example.com.", 3600),  # multi-line
+    ]
+    assert soa["serial"] == 2026010105
+    assert soa["primary_ns"] == "ns1.example.com."
+    assert soa["rname"] == "host\\.master.example.com."
+    assert soa["ttl"] == 7200
+    assert soa["minimum"] == "300"
+
+
+@pytest.mark.parametrize("current", [None, 1, 2000010100])
+def test_next_serial_moves_to_today(current):
+    import time
+    today = int(time.strftime("%Y%m%d")) * 100
+    assert bm._next_serial(current) == today
+
+
+def test_next_serial_increments_when_already_ahead():
+    import time
+    today = int(time.strftime("%Y%m%d")) * 100
+    assert bm._next_serial(today + 5) == today + 6
+
+
+@pytest.fixture()
+def zone_env(monkeypatch, tmp_path):
+    path = tmp_path / "db.example.com"
+    path.write_text(TRICKY_ZONE)
+    monkeypatch.setattr(bm, "get_zone_path", lambda name: str(path))
+    monkeypatch.setattr(bm, "validate_zone_body", lambda name, body: {"valid": True, "output": "", "error": ""})
+    monkeypatch.setattr(bm, "_write_file", lambda p, c: open(p, "w", newline="").write(c))
+    monkeypatch.setattr(bm, "_chown_zone", lambda p: None)
+    env = _ZoneEnv(path)
+    monkeypatch.setattr(bm, "rndc", lambda *a: env.reloads.append(a) or "ok")
+    return env
+
+
+class _ZoneEnv:
+    def __init__(self, path):
+        self.path, self.reloads = path, []
+
+    def read_text(self):
+        return self.path.read_text()
+
+    def write_text(self, text):
+        self.path.write_text(text)
+
+
+def _serial(text):
+    return bm.parse_zone_records(text)[1]["serial"]
+
+
+def test_add_record_appends_and_keeps_everything(zone_env):
+    bm.add_record("example.com", "api", "A", "10.0.0.9", ttl=120)
+    text = zone_env.read_text()
+    assert "; primary zone for example.com" in text   # comments kept
+    assert "; nameserver" in text
+    assert text.rstrip().endswith("api\t120\tIN\tA\t10.0.0.9")
+    records, _ = bm.parse_zone_records(text)
+    assert len(records) == 8
+    assert _serial(text) > 2026010105
+    assert zone_env.reloads
+
+
+def test_add_record_omits_ttl_equal_to_default(zone_env):
+    bm.add_record("example.com", "api", "A", "10.0.0.9", ttl=3600)
+    assert zone_env.read_text().rstrip().endswith("api\tIN\tA\t10.0.0.9")
+
+
+def test_remove_record_keeps_inherited_owner(zone_env):
+    bm.remove_record("example.com", 0)  # "@ IN NS ns1"; next line inherits "@"
+    records, _ = bm.parse_zone_records(zone_env.read_text())
+    assert [(r["name"], r["value"]) for r in records[:2]] == [("@", "ns2"), ("ns1", "10.0.0.1")]
+    assert len(records) == 6
+    assert "; primary zone for example.com" in zone_env.read_text()
+
+
+def test_update_records_keeps_ttls_and_soa_timers(zone_env):
+    records, _ = bm.parse_zone_records(zone_env.read_text())
+    bm.update_zone_records("example.com", records)
+    text = zone_env.read_text()
+    new_records, soa = bm.parse_zone_records(text)
+    assert [(r["name"], r["type"], r["value"], r["ttl"]) for r in new_records] == \
+           [(r["name"], r["type"], r["value"], r["ttl"]) for r in records]
+    assert "$TTL 3600" in text
+    assert soa["minimum"] == "300" and soa["ttl"] == 7200
+    assert soa["rname"] == "host\\.master.example.com."
+    assert soa["serial"] > 2026010105
+
+
+def test_invalid_zone_is_not_written(zone_env, monkeypatch):
+    monkeypatch.setattr(bm, "validate_zone_body",
+                        lambda name, body: {"valid": False, "output": "", "error": "bad record"})
+    before = zone_env.read_text()
+    with pytest.raises(RuntimeError, match="nothing was saved"):
+        bm.add_record("example.com", "x", "A", "not-an-ip")
+    assert zone_env.read_text() == before
+    assert not zone_env.reloads
+
+
+@pytest.mark.parametrize("extra", ["$INCLUDE other.zone\n", "$ORIGIN sub.example.com.\nfoo IN A 1.1.1.1\n",
+                                   "$GENERATE 1-5 host$ A 10.0.0.$\n"])
+def test_structured_edit_refuses_unsupported_files(zone_env, extra):
+    zone_env.write_text(TRICKY_ZONE + extra)
+    before = zone_env.read_text()
+    with pytest.raises(RuntimeError, match="raw zone file editor"):
+        bm.add_record("example.com", "x", "A", "1.2.3.4")
+    assert zone_env.read_text() == before
+    assert bm.zone_edit_status(before, "example.com")["structured_edit"] is False
+
+
+def test_records_with_newlines_are_rejected(zone_env):
+    with pytest.raises(RuntimeError, match="single non-empty line"):
+        bm.add_record("example.com", "x", "TXT", '"a"\nevil IN A 6.6.6.6')
+
+
+def test_raw_save_bumps_unchanged_serial(zone_env):
+    bm.write_zone_file("example.com", TRICKY_ZONE.replace("10.0.0.3", "10.0.0.33"))
+    text = zone_env.read_text()
+    assert "10.0.0.33" in text and _serial(text) > 2026010105
+
+
+def test_raw_save_keeps_a_raised_serial(zone_env):
+    bm.write_zone_file("example.com", TRICKY_ZONE.replace("2026010105", "4000000000"))
+    assert _serial(zone_env.read_text()) == 4000000000
+
+
+# ── Brace-aware named.conf handling (issue 5) ──────────────────────────────
+
+NESTED_CONF = """// zone "fake.com" { type master; };   <- a comment, not a zone
+zone "a.com" {
+    type master;
+    allow-transfer { 10.0.0.1; 10.0.0.2; };   # nested braces
+    /* also { braces } in a comment */
+    file "/etc/bind/zones/db.a.com";
+};
+
+zone "b.com" IN {
+    type master;
+    file "/etc/bind/zones/db.b.com";
+};
+"""
+
+
+def test_find_zone_blocks_handles_nesting_and_comments():
+    blocks = bm._find_zone_blocks(NESTED_CONF)
+    assert [b[0] for b in blocks] == ["a.com", "b.com"]
+
+
+def test_remove_zone_block_leaves_valid_config():
+    new, removed = bm._remove_zone_blocks(NESTED_CONF, "a.com")
+    assert removed is not None and "allow-transfer" in removed
+    assert "allow-transfer" not in new and "db.a.com" not in new
+    assert 'zone "b.com" IN {' in new
+    assert new.count("{") == new.count("}")
+    assert [b[0] for b in bm._find_zone_blocks(new)] == ["b.com"]
+
+
+def test_get_zones_reads_file_after_nested_block(monkeypatch, tmp_path):
+    local = tmp_path / "named.conf.local"
+    local.write_text(NESTED_CONF)
+    monkeypatch.setattr(bm, "NAMED_CONF_LOCAL", str(local))
+    monkeypatch.setattr(bm, "NAMED_CONF_DEFAULT_ZONES", str(tmp_path / "missing"))
+    zones = {z["name"]: z for z in bm.get_zones()}
+    assert set(zones) == {"a.com", "b.com"}
+    assert zones["a.com"]["file"] == "/etc/bind/zones/db.a.com"
+    assert zones["a.com"]["type"] == "master"
+
+
+# ── Config writes are validated (issue 7) ──────────────────────────────────
+
+def _conf_env(monkeypatch, tmp_path, results):
+    conf = tmp_path / "named.conf.local"
+    conf.write_text("old\n")
+    monkeypatch.setattr(bm, "_write_file", lambda p, c: open(p, "w").write(c))
+    seq = iter(results)
+    monkeypatch.setattr(bm, "check_config", lambda: next(seq))
+    return conf
+
+
+def test_conf_write_reverted_when_it_breaks_config(monkeypatch, tmp_path):
+    conf = _conf_env(monkeypatch, tmp_path, [{"valid": True, "error": ""},
+                                             {"valid": False, "error": "syntax error"}])
+    with pytest.raises(RuntimeError, match="syntax error"):
+        bm.write_conf_file(str(conf), "broken {\n")
+    assert conf.read_text() == "old\n"
+
+
+def test_conf_write_kept_when_config_was_already_failing(monkeypatch, tmp_path):
+    conf = _conf_env(monkeypatch, tmp_path, [{"valid": False, "error": "env"},
+                                             {"valid": False, "error": "env"}])
+    res = bm.write_conf_file(str(conf), "new\n")
+    assert conf.read_text() == "new\n"
+    assert res["valid"] is False
+
+
+# ── Restore rollback (issue 6) ─────────────────────────────────────────────
+
+def test_restore_failure_puts_original_files_back(monkeypatch, tmp_path):
+    conf = tmp_path / "named.conf"
+    conf.write_text("ORIGINAL\n")
+    monkeypatch.setattr(bm, "BACKUP_MEMBERS", {"named.conf": str(conf)})
+    monkeypatch.setattr(bm, "get_zones", lambda: [])
+    monkeypatch.setattr(bm, "_write_file", lambda p, c: open(p, "w").write(c))
+    monkeypatch.setattr(bm, "_chown_zone", lambda p: None)
+    monkeypatch.setattr(bm, "check_config", lambda: {"valid": False, "error": "syntax error"})
+
+    with pytest.raises(RuntimeError, match="all files were put back"):
+        bm.restore_backup(_make_tarball({"bind-config/named.conf": "BROKEN"}))
+    assert conf.read_text() == "ORIGINAL\n"

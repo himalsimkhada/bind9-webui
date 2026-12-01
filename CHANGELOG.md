@@ -13,6 +13,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Shell injection fixed:** all commands run as argument lists without a shell. Zone file paths from `named.conf.local` are confined to the BIND directories for reads, writes and deletes; restore rejects unsafe archive names; `dig` rejects arguments that look like options; `add_zone` validates the zone name and type.
 - **Auth hardening:** no hard-coded `SECRET_KEY` fallback (a random key is used instead); with no `WEBUI_PASSWORD` the API now returns 503 unless `ALLOW_NO_AUTH=true`; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES` and read right to left, so it can't be spoofed to dodge the login lockout; constant-time password comparison.
 
+### Fixed
+
+- **Record edits no longer lose data.** The zone parser now understands records without `IN`, TTL/class in either order, inherited owner names, `( … )` continuations, quoted strings and comments. Adding or deleting a record edits the file in place; bulk updates keep `$TTL`, SOA timers and per-record TTLs. Zones the editor can't represent faithfully (`$INCLUDE`, `$GENERATE`, multiple `$ORIGIN`) are refused instead of being rewritten.
+- **SOA serial is bumped on every change** (date-based `YYYYMMDDnn`), including raw saves that didn't raise it, so secondaries pick up updates.
+- **Zone blocks with nested braces** (e.g. `allow-transfer { … };`) are found, removed and moved correctly; comments and strings in `named.conf*` no longer confuse the parser.
+- **Restore really rolls back:** if validation or reload fails, every overwritten file is put back and newly created files are removed.
+- **Validate before writing:** zone files are checked with `named-checkzone` before being saved; config saves (editor, add/remove/move zone) are reverted if they make `named-checkconf` fail.
+
 ## [0.6.2] - 2026-09-05
 
 ### Added

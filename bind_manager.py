@@ -1,10 +1,10 @@
 import io
 import os
 import re
-import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 BIND_CONF_DIR = os.environ.get("BIND_CONF_DIR", "/etc/bind")
@@ -163,50 +163,148 @@ def read_conf_file(path):
     return _read_file(path)
 
 
+def _write_conf_checked(changes):
+    """Write config files and keep them only if named-checkconf still passes.
+
+    changes: list of (path, new_content). If the config was valid before and is
+    invalid afterwards, every file is put back and the change is rejected. If
+    it was already invalid beforehand (often an environment issue), the write
+    is kept and the returned result reports the problem.
+    """
+    before = check_config()
+    old = [(p, _read_file(p)) for p, _ in changes]
+    for p, c in changes:
+        _write_file(p, c)
+    after = check_config()
+    if before["valid"] and not after["valid"]:
+        for p, c in old:
+            _write_file(p, c)
+        raise RuntimeError(f"Change rejected, named-checkconf failed:\n{after['error']}".strip())
+    return after
+
+
 def write_conf_file(path, content):
-    _write_file(path, content)
+    """Save a config file. Returns the named-checkconf result after the save."""
+    return _write_conf_checked([(path, content)])
 
 
 # ── Config Parsing ──────────────────────────────────────────────────────────
 
-def _strip_comments(text):
-    text = re.sub(r'//.*', '', text)
-    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
-    return text
+def _mask_conf(text, strings=True):
+    """Blank out comments (and string contents when strings=True), keeping offsets.
+
+    named.conf allows //, # and /* */ comments; braces or keywords inside them
+    (or inside quoted strings) must not confuse the zone-block scanner.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if strings:
+                blank(i + 1, j)
+            i = j + 1
+        elif c == "#" or text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            blank(i, j)
+            i = j
+        else:
+            i += 1
+    return "".join(out)
 
 
-def _find_block(text, keyword):
-    pattern = re.compile(
-        rf'{keyword}\s*(?:\"([^\"]*)\"\s*)?{{(.*?)}}',
-        re.DOTALL
-    )
-    results = []
-    for m in pattern.finditer(text):
-        name = m.group(1) or ""
-        body = m.group(2).strip()
-        results.append((name, body))
-    return results
+_ZONE_HEAD_RE = re.compile(
+    r'(?<![\w.-])zone\s+(?:"([^"]*)"|([A-Za-z0-9._-]+))(?:\s+(?:IN|CHAOS|HS|in|chaos|hs))?\s*\{'
+)
+
+
+def _find_zone_blocks(text):
+    """Locate zone statements, counting nested braces.
+
+    Returns [(name, start, end, body)]. text[start:end] is the whole statement
+    including its closing "};" and the rest of that line, so
+    text[:start] + text[end:] removes it cleanly.
+    """
+    no_comments = _mask_conf(text, strings=False)
+    masked = _mask_conf(text, strings=True)
+    n = len(text)
+    blocks = []
+    for m in _ZONE_HEAD_RE.finditer(no_comments):
+        if masked[m.start()] != "z":  # the word "zone" inside a string
+            continue
+        name = m.group(1) if m.group(1) is not None else m.group(2)
+        open_idx = m.end() - 1
+        depth, i = 0, open_idx
+        while i < n:
+            if masked[i] == "{":
+                depth += 1
+            elif masked[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            raise RuntimeError(f'Unbalanced braces in zone "{name}"')
+        close = i
+        j = close + 1
+        while j < n and masked[j] in " \t":
+            j += 1
+        if j < n and masked[j] == ";":
+            j += 1
+        # Swallow trailing blank space through the last newline before the next statement.
+        k = j
+        while k < n and text[k] in " \t\r\n":
+            if text[k] == "\n":
+                j = k + 1
+            k += 1
+        if k >= n:
+            j = n
+        blocks.append((name, m.start(), j, text[open_idx + 1:close]))
+    return blocks
+
+
+def _remove_zone_blocks(text, zone_name):
+    """Return (text without any zone statement for zone_name, the first removed block or None)."""
+    removed = None
+    for name, start, end, _ in reversed(_find_zone_blocks(text)):
+        if name == zone_name:
+            removed = text[start:end]
+            text = text[:start] + text[end:]
+    return text, removed
 
 
 def get_zones():
     zones = []
-    raw_local = _strip_comments(_read_file(NAMED_CONF_LOCAL))
-    raw_defaults = _strip_comments(_read_file(NAMED_CONF_DEFAULT_ZONES))
-
     protected_defaults = {"localhost", "127.in-addr.arpa", "0.in-addr.arpa",
                           "255.in-addr.arpa", "."}
 
-    for source, text in [("local", raw_local), ("default", raw_defaults)]:
-        for name, body in _find_block(text, "zone"):
-            ftype = re.search(r'type\s+(\w+)', body)
-            ffile = re.search(r'file\s+"([^"]+)"', body)
-            zname = name.strip('"')
+    for source, path in [("local", NAMED_CONF_LOCAL), ("default", NAMED_CONF_DEFAULT_ZONES)]:
+        for name, _, _, body in _find_zone_blocks(_read_file(path)):
+            body_no_comments = _mask_conf(body, strings=False)
+            body_masked = _mask_conf(body, strings=True)
+            ftype = re.search(r'(?<![\w-])type\s+(\w+)', body_masked)
+            ffile = re.search(r'(?<![\w-])file\s+"([^"]+)"', body_no_comments)
             zones.append({
-                "name": zname,
+                "name": name,
                 "type": ftype.group(1) if ftype else "unknown",
                 "file": ffile.group(1) if ffile else "",
                 "source": source,
-                "protected": source == "default" and zname in protected_defaults,
+                "protected": source == "default" and name in protected_defaults,
             })
     return zones
 
@@ -247,91 +345,327 @@ def get_zone_path(zone_name):
     return _resolve_zone_path(zone['file'])
 
 
-def write_zone_file(zone_name, content):
-    content = content + "\n" if not content.endswith("\n") else content
-    path = get_zone_path(zone_name)
+# ── Zone File Parsing ───────────────────────────────────────────────────────
+# A small master-file (RFC 1035) reader that keeps enough detail to edit a
+# zone without losing records: optional TTL/class in either order, owners
+# inherited from the previous line, ( ... ) continuations, quoted strings and
+# comments. Anything it can't represent faithfully ($INCLUDE, $GENERATE, more
+# than one $ORIGIN, unparseable lines) makes the structured editor refuse the
+# zone instead of silently rewriting it; the raw editor still works.
+
+_CLASSES = {"IN", "CH", "CS", "HS"}
+_TTL_RE = re.compile(r"^(\d+[smhdwSMHDW]?)+$")
+_TTL_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_RTYPE_RE = re.compile(r"^[A-Z][A-Z0-9-]*$")
+
+
+def _ttl_seconds(tok):
+    return sum(int(num) * _TTL_UNITS[unit.lower()]
+               for num, unit in re.findall(r"(\d+)([smhdwSMHDW]?)", tok))
+
+
+def _zone_entries(text):
+    """Split zone text into logical entries, joining ( ... ) continuations.
+
+    Each entry: tokens, inherited (line starts with blank -> previous owner),
+    start/end character offsets covering the entry and its newline.
+    """
+    entries = []
+    i, n = 0, len(text)
+    while i < n:
+        start = i
+        tokens = []
+        depth = 0
+        inherited = text[i] in " \t"
+        while i < n:
+            c = text[i]
+            if c == '"':
+                j = i + 1
+                while j < n and text[j] not in '"\n':
+                    j += 2 if text[j] == "\\" else 1
+                end = j + 1 if j < n and text[j] == '"' else j
+                tokens.append(text[i:end])
+                i = end
+            elif c == ";":
+                j = text.find("\n", i)
+                i = n if j == -1 else j
+            elif c == "(":
+                depth += 1
+                i += 1
+            elif c == ")":
+                depth = max(0, depth - 1)
+                i += 1
+            elif c == "\n":
+                i += 1
+                if depth == 0:
+                    break
+            elif c in " \t\r":
+                i += 1
+            else:
+                j = i
+                while j < n and text[j] not in ' \t\r\n;()"':
+                    j += 2 if text[j] == "\\" else 1
+                tokens.append(text[i:j])
+                i = j
+        entries.append({"tokens": tokens, "inherited": inherited, "start": start, "end": i})
+    return entries
+
+
+def _soa_display_email(rname):
+    """hostmaster.example.com. -> hostmaster@example.com. (first unescaped dot)."""
+    if "@" in rname:
+        return rname
+    m = re.search(r"(?<!\\)\.", rname)
+    return rname if not m else rname[:m.start()] + "@" + rname[m.end():]
+
+
+def _parse_zone(text):
+    """Parse zone text. Records/SOA carry _start/_end offsets for in-place edits."""
+    default_ttl = None
+    origins = []
+    problems = []
+    soa = None
+    records = []
+    last_owner = None
+    for e in _zone_entries(text):
+        t = e["tokens"]
+        if not t:
+            continue
+        raw = text[e["start"]:e["end"]].strip()
+        if t[0].startswith("$"):
+            directive = t[0].upper()
+            if directive == "$TTL" and len(t) > 1 and _TTL_RE.match(t[1]):
+                default_ttl = _ttl_seconds(t[1])
+            elif directive == "$ORIGIN" and len(t) > 1:
+                origins.append(t[1])
+            else:
+                problems.append(f"unsupported directive {directive}")
+            continue
+        if e["inherited"]:
+            owner, rest = last_owner, t
+        else:
+            owner, rest = t[0], t[1:]
+        ttl = klass = None
+        while rest:
+            tok = rest[0]
+            if klass is None and tok.upper() in _CLASSES:
+                klass = tok.upper()
+            elif ttl is None and _TTL_RE.match(tok):
+                ttl = _ttl_seconds(tok)
+            else:
+                break
+            rest = rest[1:]
+        if owner is None or not rest or not _RTYPE_RE.match(rest[0].upper()):
+            problems.append(f"could not parse: {raw[:80]}")
+            continue
+        last_owner = owner
+        rtype = rest[0].upper()
+        fields = rest[1:]
+        if rtype == "SOA":
+            if len(fields) < 7 or not fields[2].isdigit():
+                problems.append("could not parse the SOA record")
+                continue
+            soa = {
+                "owner": owner,
+                "ttl": ttl,
+                "primary_ns": fields[0],
+                "rname": fields[1],
+                "admin_email": _soa_display_email(fields[1]),
+                "serial": int(fields[2]),
+                "refresh": fields[3],
+                "retry": fields[4],
+                "expire": fields[5],
+                "minimum": fields[6],
+                "raw": raw,
+                "_start": e["start"],
+                "_end": e["end"],
+            }
+            continue
+        records.append({
+            "name": owner,
+            "ttl": ttl if ttl is not None else (default_ttl or 3600),
+            "explicit_ttl": ttl,
+            "class": klass or "IN",
+            "type": rtype,
+            "value": " ".join(fields),
+            "raw": raw,
+            "_start": e["start"],
+            "_end": e["end"],
+            "_inherited": e["inherited"],
+        })
+    return {"default_ttl": default_ttl, "origins": origins, "problems": problems,
+            "soa": soa, "records": records}
+
+
+def _public(d):
+    return {k: v for k, v in d.items() if not k.startswith("_")} if d else d
+
+
+def parse_zone_records(zone_text):
+    z = _parse_zone(zone_text)
+    return [_public(r) for r in z["records"]], _public(z["soa"])
+
+
+def _structured_edit_problem(z, zone_name):
+    """Why the record editor can't safely rewrite this zone (None if it can)."""
+    if z["problems"]:
+        return "; ".join(dict.fromkeys(z["problems"]))
+    apex = zone_name.rstrip(".").lower()
+    for origin in z["origins"]:
+        if origin.rstrip(".").lower() != apex:
+            return f"$ORIGIN {origin} differs from the zone name"
+    if len(z["origins"]) > 1:
+        return "more than one $ORIGIN"
+    if any(r["class"] != "IN" for r in z["records"]):
+        return "records with a class other than IN"
+    return None
+
+
+def zone_edit_status(zone_text, zone_name):
+    """For the API: can the structured record editor change this zone?"""
+    problem = _structured_edit_problem(_parse_zone(zone_text), zone_name)
+    return {"structured_edit": problem is None, "structured_edit_problem": problem}
+
+
+def _require_structured(z, zone_name):
+    problem = _structured_edit_problem(z, zone_name)
+    if problem:
+        raise RuntimeError(
+            f"The record editor can't safely rewrite this zone ({problem}). "
+            "Edit it in the raw zone file editor instead.")
+
+
+# ── Serial numbers ──────────────────────────────────────────────────────────
+
+def _next_serial(current):
+    """Next SOA serial: today's YYYYMMDD00, or current + 1 if that is not higher."""
+    today = int(time.strftime("%Y%m%d")) * 100
+    current = int(current or 0)
+    nxt = today if current < today else current + 1
+    if nxt > 4294967295:
+        raise RuntimeError("SOA serial would overflow; reset it manually in the raw editor")
+    return nxt
+
+
+def _render_soa(soa, serial):
+    ttl = f" {soa['ttl']}" if soa.get("ttl") is not None else ""
+    return (f"{soa.get('owner', '@')}{ttl} IN SOA {soa['primary_ns']} {soa['rname']} (\n"
+            f"    {serial:<11} ; serial\n"
+            f"    {soa['refresh']:<11} ; refresh\n"
+            f"    {soa['retry']:<11} ; retry\n"
+            f"    {soa['expire']:<11} ; expire\n"
+            f"    {soa['minimum']:<11} ; minimum\n"
+            ")\n")
+
+
+def _with_serial(text, serial):
+    """Return text with the SOA serial set to serial (SOA block re-rendered)."""
+    soa = _parse_zone(text)["soa"]
+    if not soa:
+        return text
+    return text[:soa["_start"]] + _render_soa(soa, serial) + text[soa["_end"]:]
+
+
+def _bump_serial(text):
+    soa = _parse_zone(text)["soa"]
+    return _with_serial(text, _next_serial(soa["serial"])) if soa else text
+
+
+# ── Building / saving zone files ────────────────────────────────────────────
+
+_REC_NAME_RE = re.compile(r'^[^\s;()"]+$')
+
+
+def _clean_records(records):
+    """Validate records from the API; returns normalized dicts."""
+    if not isinstance(records, list):
+        raise RuntimeError("records must be a list")
+    clean = []
+    for i, r in enumerate(records):
+        if not isinstance(r, dict):
+            raise RuntimeError(f"Record {i + 1}: must be an object")
+        name = str(r.get("name") or "@").strip()
+        rtype = str(r.get("type") or "").strip().upper()
+        value = str(r.get("value") or "").strip()
+        ttl = r.get("explicit_ttl", r.get("ttl"))
+        if not _REC_NAME_RE.match(name):
+            raise RuntimeError(f"Record {i + 1}: invalid name {name!r}")
+        if not _RTYPE_RE.match(rtype) or rtype == "SOA":
+            raise RuntimeError(f"Record {i + 1}: invalid type {rtype!r}")
+        if not value or "\n" in value or "\r" in value:
+            raise RuntimeError(f"Record {i + 1}: value must be a single non-empty line")
+        if ttl in ("", None):
+            ttl = None
+        else:
+            try:
+                ttl = int(ttl)
+            except (TypeError, ValueError):
+                raise RuntimeError(f"Record {i + 1}: TTL must be a number")
+            if not 0 <= ttl <= 2147483647:
+                raise RuntimeError(f"Record {i + 1}: TTL out of range")
+        clean.append({"name": name, "type": rtype, "value": value, "ttl": ttl})
+    return clean
+
+
+def _record_line(r, default_ttl):
+    ttl = r.get("ttl")
+    if ttl is not None and int(ttl) != int(default_ttl):
+        return f"{r['name']}\t{int(ttl)}\tIN\t{r['type']}\t{r['value']}"
+    return f"{r['name']}\tIN\t{r['type']}\t{r['value']}"
+
+
+def build_zone_file(zone_name, records, soa=None, ttl=3600, origin=None):
+    lines = []
+    origin = (origin or zone_name).rstrip(".")
+    lines.append(f"$TTL {ttl}")
+    lines.append(f"$ORIGIN {origin}.")
+    lines.append("")
+
+    if soa:
+        soa_ttl = f" {soa['ttl']}" if soa.get("ttl") is not None else ""
+        rname = soa.get("rname") or soa["admin_email"].replace("@", ".")
+        serial = soa.get("serial") or _next_serial(0)
+        lines.append(f"@{soa_ttl} IN SOA {soa['primary_ns']} {rname} (")
+        lines.append(f"    {serial:<11} ; serial")
+        lines.append(f"    {soa.get('refresh', 3600):<11} ; refresh")
+        lines.append(f"    {soa.get('retry', 900):<11} ; retry")
+        lines.append(f"    {soa.get('expire', 604800):<11} ; expire")
+        lines.append(f"    {soa.get('minimum', 86400):<11} ; minimum")
+        lines.append(")")
+        lines.append("")
+
+    for r in records:
+        lines.append(_record_line({
+            "name": r.get("name", "@"),
+            "type": r.get("type", "A"),
+            "value": r.get("value", ""),
+            "ttl": r.get("explicit_ttl", r.get("ttl")),
+        }, ttl))
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _save_zone(zone_name, path, content):
+    """Validate with named-checkzone, then write and reload. Nothing is written if invalid."""
+    check = validate_zone_body(zone_name, content)
+    if not check["valid"]:
+        raise RuntimeError(f"Zone file invalid, nothing was saved:\n{(check['error'] or check['output']).strip()}")
     _write_file(path, content)
     _chown_zone(path)
     rndc("reload")
     return path
 
 
-def parse_zone_records(zone_text):
-    records = []
-    ttl_match = re.search(r'\$TTL\s+(\d+)', zone_text)
-    default_ttl = int(ttl_match.group(1)) if ttl_match else 3600
-
-    soa_match = re.search(
-        r'@\s+IN\s+SOA\s+(\S+)\s+(\S+)\s*\((.*?)\)',
-        zone_text, re.DOTALL
-    )
-    soa = None
-    if soa_match:
-        soa = {
-            "primary_ns": soa_match.group(1),
-            "admin_email": soa_match.group(2).replace(".", "@", 1) if "@" not in soa_match.group(2) else soa_match.group(2),
-            "raw": soa_match.group(0),
-        }
-
-    for line in zone_text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("$") or line.startswith(";") or line.startswith("(") or line.startswith(")"):
-            continue
-        if "SOA" in line:
-            continue
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        if parts[0] in ("$TTL", "$ORIGIN"):
-            continue
-        name = parts[0]
-        idx = 1
-        ttl = default_ttl
-        if parts[idx].isdigit():
-            ttl = int(parts[idx])
-            idx += 1
-        if idx >= len(parts) or parts[idx] != "IN":
-            continue
-        idx += 1
-        if idx >= len(parts):
-            continue
-        rtype = parts[idx]
-        value = " ".join(parts[idx + 1:])
-        records.append({
-            "name": name,
-            "ttl": ttl,
-            "type": rtype,
-            "value": value,
-            "raw": line,
-        })
-    return records, soa
-
-
-def build_zone_file(zone_name, records, soa=None, ttl=3600, origin=None):
-    lines = []
-    origin = origin or zone_name
-    lines.append(f"$TTL {ttl}")
-    lines.append(f"$ORIGIN {origin}.")
-    lines.append("")
-
-    if soa:
-        lines.append(f"@ IN SOA {soa['primary_ns']} {soa['admin_email'].replace('@', '.')} (")
-        lines.append("    2024010101  ; serial")
-        lines.append("    3600        ; refresh")
-        lines.append("    900         ; retry")
-        lines.append("    604800      ; expire")
-        lines.append("    86400       ; minimum")
-        lines.append(")")
-        lines.append("")
-
-    for r in records:
-        name = r.get("name", "@")
-        rtype = r.get("type", "A")
-        value = r.get("value", "")
-        lines.append(f"{name}\tIN\t{rtype}\t{value}")
-
-    lines.append("")
-    return "\n".join(lines)
+def write_zone_file(zone_name, content):
+    """Save raw zone text. Bumps the SOA serial if the edit didn't raise it."""
+    content = content + "\n" if not content.endswith("\n") else content
+    path = get_zone_path(zone_name)
+    old_soa = _parse_zone(_read_file(path))["soa"]
+    new_soa = _parse_zone(content)["soa"]
+    if old_soa and new_soa and new_soa["serial"] <= old_soa["serial"]:
+        content = _with_serial(content, _next_serial(old_soa["serial"]))
+    return _save_zone(zone_name, path, content)
 
 
 # ── Zone Management ─────────────────────────────────────────────────────────
@@ -351,26 +685,37 @@ def add_zone(zone_name, zone_type="master", records=None, body=None, ttl=3600):
     zone_path = _safe_path(f"{ZONE_DIR}/{zone_file}")
 
     if body is not None and body.strip():
-        content = body
+        content = body if body.endswith("\n") else body + "\n"
     else:
         if records is None:
             records = [
-                {"name": "@", "type": "NS", "value": f"ns1.{zone_name}.", "ttl": 3600},
-                {"name": "ns1", "type": "A", "value": "127.0.0.1", "ttl": 3600},
+                {"name": "@", "type": "NS", "value": f"ns1.{zone_name}."},
+                {"name": "ns1", "type": "A", "value": "127.0.0.1"},
             ]
+        records = _clean_records(records)
 
         default_soa = {
             "primary_ns": f"ns1.{zone_name}.",
             "admin_email": f"admin.{zone_name}",
         }
         content = build_zone_file(zone_name, records, soa=default_soa, ttl=ttl)
+
+    check = validate_zone_body(zone_name, content)
+    if not check["valid"]:
+        raise RuntimeError(f"Zone file invalid:\n{(check['error'] or check['output']).strip()}")
     _write_file(zone_path, content)
     _chown_zone(zone_path)
 
     zone_block = f'zone "{zone_name}" {{\n    type {zone_type};\n    file "{zone_path}";\n}};\n\n'
-
     existing = _read_file(NAMED_CONF_LOCAL)
-    _write_file(NAMED_CONF_LOCAL, existing + zone_block)
+    try:
+        _write_conf_checked([(NAMED_CONF_LOCAL, existing + zone_block)])
+    except RuntimeError:
+        try:
+            _remove_file(zone_path)
+        except (RuntimeError, OSError):
+            pass
+        raise
 
     rndc("reload")
     return True
@@ -400,18 +745,14 @@ def remove_zone(zone_name):
     if zone.get("protected"):
         raise RuntimeError(f"'{zone_name}' is a protected system zone and cannot be deleted")
 
-    conf = _read_file(NAMED_CONF_LOCAL)
-    pattern = re.compile(
-        rf'zone\s+"{re.escape(zone_name)}"\s*\{{.*?\}};\s*',
-        re.DOTALL
-    )
-    new_conf = pattern.sub("", conf)
-    _write_file(NAMED_CONF_LOCAL, new_conf)
-
-    defaults_conf = _read_file(NAMED_CONF_DEFAULT_ZONES)
-    new_defaults_conf = pattern.sub("", defaults_conf)
-    if new_defaults_conf != defaults_conf:
-        _write_file(NAMED_CONF_DEFAULT_ZONES, new_defaults_conf)
+    changes = []
+    for conf_path in (NAMED_CONF_LOCAL, NAMED_CONF_DEFAULT_ZONES):
+        conf = _read_file(conf_path)
+        new_conf, removed = _remove_zone_blocks(conf, zone_name)
+        if removed is not None:
+            changes.append((conf_path, new_conf))
+    if changes:
+        _write_conf_checked(changes)
 
     if zone["file"]:
         # Only delete files inside the BIND directories; anything else is left alone.
@@ -435,83 +776,73 @@ def move_zone_source(zone_name, target):
     if zone["source"] == target:
         raise RuntimeError(f"Zone {zone_name} is already in {target} config")
 
-    pattern = re.compile(
-        rf'zone\s+"{re.escape(zone_name)}"\s*\{{.*?\}};\s*',
-        re.DOTALL
-    )
-
     from_conf = NAMED_CONF_LOCAL if zone["source"] == "local" else NAMED_CONF_DEFAULT_ZONES
     to_conf = NAMED_CONF_LOCAL if target == "local" else NAMED_CONF_DEFAULT_ZONES
 
-    block_match = re.search(
-        rf'zone\s+"{re.escape(zone_name)}"\s*\{{.*?\}};\s*',
-        _read_file(from_conf), re.DOTALL
-    )
-    if not block_match:
+    new_src, block = _remove_zone_blocks(_read_file(from_conf), zone_name)
+    if block is None:
         raise RuntimeError(f"Could not find zone block for {zone_name}")
-
-    block = block_match.group(0)
-
-    src = _read_file(from_conf)
-    new_src = pattern.sub("", src)
-    _write_file(from_conf, new_src)
+    block = block.rstrip() + "\n"
 
     dst = _read_file(to_conf)
-    _write_file(to_conf, dst.rstrip() + "\n\n" + block)
+    _write_conf_checked([(from_conf, new_src), (to_conf, dst.rstrip() + "\n\n" + block)])
 
     rndc("reload")
     return True
 
 
 def update_zone_records(zone_name, records):
-    zones = get_zones()
-    zone = next((z for z in zones if z["name"] == zone_name), None)
-    if not zone:
-        raise RuntimeError(f"Zone {zone_name} not found")
+    """Replace all records (not the SOA). Keeps $TTL, SOA timers, record TTLs."""
+    path = get_zone_path(zone_name)
+    z = _parse_zone(_read_file(path))
+    _require_structured(z, zone_name)
+    records = _clean_records(records)
 
-    soa = {
+    soa = dict(z["soa"]) if z["soa"] else {
         "primary_ns": f"ns1.{zone_name}.",
         "admin_email": f"admin.{zone_name}",
     }
-
-    existing_text = get_zone_file(zone_name)
-    existing_records, existing_soa = parse_zone_records(existing_text)
-    if existing_soa:
-        soa = existing_soa
-
-    content = build_zone_file(zone_name, records, soa=soa)
-
-    zone_path = _resolve_zone_path(zone['file'])
-    _write_file(zone_path, content)
-    _chown_zone(zone_path)
-
-    rndc("reload")
+    soa["serial"] = _next_serial(soa.get("serial"))
+    content = build_zone_file(zone_name, records, soa=soa, ttl=z["default_ttl"] or 3600)
+    _save_zone(zone_name, path, content)
     return True
 
 
-def add_record(zone_name, name, rtype, value, ttl=3600):
-    existing_text = get_zone_file(zone_name)
-    records, soa = parse_zone_records(existing_text)
-
-    records.append({
-        "name": name,
-        "ttl": ttl,
-        "type": rtype,
-        "value": value,
-    })
-
-    return update_zone_records(zone_name, records)
+def add_record(zone_name, name, rtype, value, ttl=None):
+    """Append one record to the zone file, leaving everything else untouched."""
+    path = get_zone_path(zone_name)
+    text = _read_file(path)
+    z = _parse_zone(text)
+    _require_structured(z, zone_name)
+    rec = _clean_records([{"name": name, "type": rtype, "value": value, "ttl": ttl}])[0]
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += _record_line(rec, z["default_ttl"] or 3600) + "\n"
+    _save_zone(zone_name, path, _bump_serial(text))
+    return True
 
 
 def remove_record(zone_name, record_index):
-    existing_text = get_zone_file(zone_name)
-    records, soa = parse_zone_records(existing_text)
+    """Delete one record line in place, leaving everything else untouched."""
+    path = get_zone_path(zone_name)
+    text = _read_file(path)
+    z = _parse_zone(text)
+    _require_structured(z, zone_name)
+    records = z["records"]
 
-    if record_index < 0 or record_index >= len(records):
+    if not isinstance(record_index, int) or record_index < 0 or record_index >= len(records):
         raise RuntimeError("Invalid record index")
 
-    records.pop(record_index)
-    return update_zone_records(zone_name, records)
+    r = records[record_index]
+    start, end = r["_start"], r["_end"]
+    new = text[:start] + text[end:]
+    nxt = records[record_index + 1] if record_index + 1 < len(records) else None
+    if nxt and nxt["_inherited"] and not r["_inherited"]:
+        # The next line borrowed this record's owner name; spell it out.
+        pos = nxt["_start"] - (end - start)
+        new = new[:pos] + r["name"] + new[pos:]
+    _save_zone(zone_name, path, _bump_serial(new))
+    return True
 
 
 # ── Bulk Host Mapping ────────────────────────────────────────────────────────
@@ -705,7 +1036,10 @@ def get_logs(lines=100, query=""):
 # ── Validation ──────────────────────────────────────────────────────────────
 
 def check_config():
-    out, err, rc = _run(_sudo() + ["named-checkconf", NAMED_CONF])
+    try:
+        out, err, rc = _run(_sudo() + ["named-checkconf", NAMED_CONF])
+    except RuntimeError as exc:  # named-checkconf missing or timed out
+        return {"valid": False, "error": str(exc)}
     return {"valid": rc == 0, "error": err or out}
 
 
@@ -812,29 +1146,24 @@ def restore_backup(data):
         if arc.startswith("zones/") and arc != "zones/":
             zone_dests[arc] = _restore_zone_path(os.path.basename(arc))
 
-    # Snapshot everything we are about to overwrite so we can roll back.
-    backup_dir = Path(f"/tmp/bind_ui_restore_{os.getpid()}")
-    shutil.rmtree(backup_dir, ignore_errors=True)
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
     target_map = []
     for name, path in BACKUP_MEMBERS.items():
         arc = _find_member(name)
-        if arc is None:
-            continue
-        if os.path.exists(path):
-            shutil.copy2(path, backup_dir / f"conf-{name}")
-        target_map.append((path, member_data[arc]))
+        if arc is not None:
+            target_map.append((path, member_data[arc]))
+    zone_map = [(dest, member_data[arc]) for arc, dest in zone_dests.items()]
 
-    zone_map = []
-    for arc, dest in zone_dests.items():
-        payload = member_data[arc]
-        if os.path.exists(dest):
-            shutil.copy2(dest, backup_dir / f"zone-{os.path.basename(arc)}")
-        zone_map.append((dest, payload))
+    # Snapshot everything we are about to overwrite (None = file didn't exist),
+    # so any failure below puts the server's files back exactly as they were.
+    snapshots = {}
+    for path, _ in target_map + zone_map:
+        if path not in snapshots:
+            snapshots[path] = _read_file(path) if os.path.exists(path) else None
 
+    applied = []
     try:
         for path, payload in target_map + zone_map:
+            applied.append(path)
             _write_file(path, payload.decode(errors="replace"))
             _chown_zone(path)
 
@@ -857,8 +1186,28 @@ def restore_backup(data):
 
         rndc("reload")
         return {"config_files": len(target_map), "zone_files": len(zone_map), "warnings": warnings}
-    finally:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception as exc:
+        failed = _rollback(applied, snapshots)
+        if failed:
+            note = "Rollback FAILED for: " + ", ".join(failed) + ". Check these files by hand."
+        else:
+            note = "No changes were kept: all files were put back as they were."
+        raise RuntimeError(f"{exc}\n{note}") from exc
+
+
+def _rollback(paths, snapshots):
+    """Put files back to their snapshot (or delete ones that didn't exist). Returns failures."""
+    failed = []
+    for path in dict.fromkeys(reversed(paths)):
+        try:
+            original = snapshots.get(path)
+            if original is None:
+                _remove_file(path)
+            else:
+                _write_file(path, original)
+        except Exception:
+            failed.append(path)
+    return failed
 
 
 # ── Dig ─────────────────────────────────────────────────────────────────────

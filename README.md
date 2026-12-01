@@ -92,12 +92,12 @@ stays yours; the dashboard just makes it pleasant.
 | **Server status** | `/api/status` raw `rndc status` plus `/api/status/structured` (parsed key-values: version, zones, workers, boot time, query logging). |
 | **Zone management** | List, create, detail (records + SOA + raw file), edit records, raw zone-file save, delete — full CRUD API. |
 | **Add-zone validation** | `/api/zone/preview` builds a zone file client-side (Simple wizard) and `/api/zone` validates raw bodies with `named-checkzone` before writing. |
-| **Record operations** | Add single records, delete by index, or bulk-update a zone's records. |
+| **Record operations** | Add single records, delete by index, or bulk-update a zone's records. Adding and deleting edit the file in place, so comments and formatting are kept; every change bumps the SOA serial (`YYYYMMDDnn`). Zones using `$INCLUDE`, `$GENERATE` or more than one `$ORIGIN` are refused by the record editor (`structured_edit: false` in the zone detail) and must be edited in the raw editor. |
 | **Host Mapper** | `/api/map-hosts` turns `IP host1 host2 …` lines into A records across matching zones, with duplicate / missing-zone reporting. |
 | **Source control** | Move zones (`/api/zone/<name>/source`) between `named.conf.local` and `named.conf.default-zones`; the API respects the protected flag on built-in system zones. |
 | **Config editor** | Read/write `named.conf`, `named.conf.options`, `named.conf.local`, `named.conf.default-zones` with full comment preservation. |
-| **Validation** | `named-checkconf` / `named-checkzone` on demand, before and after edits. |
-| **Backup & restore** | Gzipped tarball of all config + zones (+ rndc key); validated restore with a hard config gate and zone issues downgraded to warnings. |
+| **Validation** | Every zone change is checked with `named-checkzone` before it is written; config saves are rolled back if they make `named-checkconf` fail. Also available on demand. |
+| **Backup & restore** | Gzipped tarball of all config + zones (+ rndc key); validated restore with a hard config gate (any failure puts every file back) and zone issues downgraded to warnings. |
 | **DNS lookup (Dig)** | `dig` from the API against the managed BIND. |
 | **Log viewer** | BIND log tail with line-count control and text filtering. |
 | **rndc controls** | `reload`, `flush`, `stats`, `querylog` toggle. |

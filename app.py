@@ -290,7 +290,8 @@ def api_zone_detail(name):
         protected = zone.get("protected", False) if zone else False
         records, soa = bm.parse_zone_records(text)
         return _ok({"zone": name, "records": records, "soa": soa, "raw": text,
-                    "path": path, "source": source, "protected": protected})
+                    "path": path, "source": source, "protected": protected,
+                    **bm.zone_edit_status(text, name)})
     except Exception as e:
         return _err(e)
 
@@ -408,7 +409,7 @@ def api_record_add(name):
             return _err(f"Missing field: {f}")
     try:
         bm.add_record(name, data["name"], data["type"], data["value"],
-                      ttl=data.get("ttl", 3600))
+                      ttl=data.get("ttl"))
         return _ok(msg="Record added")
     except Exception as e:
         return _err(e)
@@ -454,8 +455,11 @@ def api_config_set(name):
     data = request.json or {}
     content = data.get("content", "")
     try:
-        bm.write_conf_file(path, content)
-        return _ok(msg=f"{name} saved")
+        res = bm.write_conf_file(path, content)
+        if not res["valid"]:
+            # The config was already failing named-checkconf before this save.
+            return _ok(res, msg=f"{name} saved, but named-checkconf still reports errors")
+        return _ok(res, msg=f"{name} saved")
     except Exception as e:
         return _err(e)
 
