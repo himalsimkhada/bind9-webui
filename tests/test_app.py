@@ -16,6 +16,7 @@ PASSWORD = "test-password-123"
 @pytest.fixture()
 def client():
     a.WEBUI_PASSWORD = PASSWORD
+    a.ALLOW_NO_AUTH = False
     a._login_failures.clear()
     a._login_locked_until.clear()
     a.app.config["TESTING"] = True
@@ -54,8 +55,9 @@ def test_logout_clears_session(client):
     assert r.get_json()["data"]["auth"] is False
 
 
-def test_auth_disabled_when_no_password(client):
+def test_auth_disabled_when_no_password_and_opted_out(client):
     a.WEBUI_PASSWORD = ""
+    a.ALLOW_NO_AUTH = True
     r = client.get("/api/session")
     assert r.get_json()["data"]["auth_required"] is False
     r = client.get("/api/zones")
@@ -239,5 +241,46 @@ def test_metrics_after_login(client):
 
 def test_metrics_open_when_auth_off(client):
     a.WEBUI_PASSWORD = ""
+    a.ALLOW_NO_AUTH = True
     r = client.get("/metrics")
     assert r.status_code == 200
+
+# ── Hardening: no-password mode, secret key, proxy headers ─────────────────
+
+def test_no_password_rejects_api_by_default(client):
+    a.WEBUI_PASSWORD = ""
+    r = client.get("/api/zones")
+    assert r.status_code == 503
+    assert "WEBUI_PASSWORD" in r.get_json()["error"]
+    r = client.get("/api/session")
+    assert r.get_json()["data"] == {"auth": False, "auth_required": True, "configured": False}
+    assert client.get("/healthz").status_code == 200
+
+
+def test_secret_key_is_not_the_old_default():
+    assert a.app.secret_key != "bind9-webui-dev-secret-change-me"
+    assert len(a.app.secret_key) >= 32
+
+
+def test_spoofed_forwarded_for_does_not_bypass_lockout(client):
+    # Direct (untrusted) client: a new fake X-Forwarded-For on every attempt
+    # must still count against its real address.
+    env = {"REMOTE_ADDR": "203.0.113.7"}
+    for i in range(5):
+        client.post("/api/login", json={"password": "wrong"},
+                    headers={"X-Forwarded-For": f"198.51.100.{i}"}, environ_base=env)
+    r = client.post("/api/login", json={"password": PASSWORD},
+                    headers={"X-Forwarded-For": "198.51.100.99"}, environ_base=env)
+    assert r.status_code == 429
+
+
+def test_client_ip_from_trusted_proxy_uses_rightmost_untrusted_hop():
+    with a.app.test_request_context(
+            "/", environ_base={"REMOTE_ADDR": "172.18.0.5"},
+            headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.9"}):
+        # 1.2.3.4 was written by the client itself; 203.0.113.9 by the proxy.
+        assert a._client_ip() == "203.0.113.9"
+    with a.app.test_request_context(
+            "/", environ_base={"REMOTE_ADDR": "203.0.113.50"},
+            headers={"X-Forwarded-For": "1.2.3.4"}):
+        assert a._client_ip() == "203.0.113.50"

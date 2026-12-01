@@ -1,7 +1,6 @@
 import io
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tarfile
@@ -26,37 +25,84 @@ _IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 def _sudo():
     """Prefix for privileged commands. Root (Docker) needs no sudo, bare-metal user does."""
-    return "" if _IS_ROOT else "sudo "
+    return [] if _IS_ROOT else ["sudo", "-n"]
 
 
-def _rndc_cmd(command):
-    """Build an rndc command line, connecting over TCP when RNDC_HOST is set."""
-    rndc = f"{_sudo()}rndc"
+# Commands never go through a shell: every call passes an argument list, so
+# zone names, paths and dig queries can't inject shell syntax.
+
+# A DNS name as BIND and the API accept it. Also rejects a leading "-", so a
+# name can never be read as a command-line option.
+_ZONE_NAME_RE = re.compile(r"^[A-Za-z0-9_]([A-Za-z0-9_-]*)(\.[A-Za-z0-9_-]+)*\.?$")
+
+
+def valid_zone_name(name):
+    """True for a syntactically valid zone name (letters, digits, -, _ and dots)."""
+    if not isinstance(name, str) or not name or len(name) > 253 or ".." in name:
+        return False
+    if name in (".",):
+        return True
+    return bool(_ZONE_NAME_RE.match(name))
+
+
+def _require_zone_name(name):
+    if not valid_zone_name(name):
+        raise RuntimeError(f"Invalid zone name: {name!r}")
+    return name
+
+
+def _allowed_roots():
+    # /var/lib/bind (Debian dynamic zones) and /var/named (RHEL) are the
+    # distros' standard zone-data directories.
+    roots = {BIND_CONF_DIR, ZONE_DIR, ZONE_CACHE_DIR, "/var/lib/bind", "/var/named"}
+    return [os.path.realpath(r) for r in roots if r]
+
+
+def _safe_path(path):
+    """Resolve a path and refuse it unless it lies inside a BIND directory.
+
+    Zone file paths come from named.conf.local, which API users can edit, so
+    they must not be able to point reads, writes or deletes anywhere else.
+    """
+    real = os.path.realpath(str(path))
+    for root in _allowed_roots():
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return real
+    raise RuntimeError(f"Refusing to touch {path}: outside the BIND directories")
+
+
+def _rndc_cmd(*args):
+    """Build an rndc argv, connecting over TCP when RNDC_HOST is set."""
+    cmd = _sudo() + ["rndc"]
     host = os.environ.get("RNDC_HOST", "").strip()
     port = os.environ.get("RNDC_PORT", "953").strip()
     key = os.environ.get("RNDC_KEY", f"{BIND_CONF_DIR}/rndc.key")
     if host:
-        rndc += f" -s {host} -p {port}"
-    rndc += f" -k {key}"
-    return f"{rndc} {command}"
+        cmd += ["-s", host, "-p", port]
+    cmd += ["-k", key]
+    return cmd + list(args)
 
 
 def _run(cmd, check=False):
+    if isinstance(cmd, str):
+        raise TypeError("_run takes an argument list, not a shell string")
     try:
         r = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=RNDCTIMEOUT
+            cmd, capture_output=True, text=True, timeout=RNDCTIMEOUT
         )
-        if check and r.returncode != 0:
-            raise RuntimeError(r.stderr.strip() or f"Command failed: {cmd}")
-        return r.stdout.strip(), r.stderr.strip(), r.returncode
     except subprocess.TimeoutExpired:
         raise RuntimeError("Command timed out")
+    except FileNotFoundError:
+        raise RuntimeError(f"Command not found: {cmd[0]}")
+    if check and r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"Command failed: {cmd[0]}")
+    return r.stdout.strip(), r.stderr.strip(), r.returncode
 
 
-def rndc(command):
-    out, err, rc = _run(_rndc_cmd(command))
+def rndc(*args):
+    out, err, rc = _run(_rndc_cmd(*args))
     if rc != 0:
-        raise RuntimeError(err or f"rndc {command} failed")
+        raise RuntimeError(err or f"rndc {' '.join(args)} failed")
     return out
 
 
@@ -66,23 +112,49 @@ def _read_file(path):
     except FileNotFoundError:
         return ""
     except PermissionError:
-        out, _, _ = _run(f"{_sudo()}cat {path}")
+        out, _, _ = _run(_sudo() + ["cat", "--", str(path)])
         return out
 
 
 def _write_file(path, content):
-    tmp = f"/tmp/bind_ui_{os.getpid()}.conf"
-    Path(tmp).write_text(content)
-    _run(f"{_sudo()}cp {tmp} {path}", check=True)
-    _run(f"{_sudo()}chmod 644 {path}")
-    os.unlink(tmp)
+    path = str(path)
+    if _IS_ROOT:
+        # Same semantics as the old `cp`: overwrite in place (keeps the file's
+        # owner) and make it world-readable.
+        Path(path).write_text(content)
+        os.chmod(path, 0o644)
+        return
+    fd, tmp = tempfile.mkstemp(prefix="bindui-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        _run(_sudo() + ["cp", "--", tmp, path], check=True)
+        _run(_sudo() + ["chmod", "644", "--", path])
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _remove_file(path):
+    path = _safe_path(path)
+    if _IS_ROOT:
+        os.remove(path)
+    else:
+        _run(_sudo() + ["rm", "-f", "--", path], check=True)
+
+
+_OWNER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$")
 
 
 def _chown_zone(path):
     """Make a zone file writable by the BIND runtime user (Docker)."""
     owner = os.environ.get("ZONE_OWNER", "").strip()
     if owner:
-        _run(f"{_sudo()}chown {owner} {path}")
+        if not _OWNER_RE.match(owner):
+            raise RuntimeError("ZONE_OWNER must look like user or user:group")
+        _run(_sudo() + ["chown", owner, "--", str(path)])
 
 
 # ── Config File Read/Write ──────────────────────────────────────────────────
@@ -140,18 +212,23 @@ def get_zones():
 
 
 def _resolve_zone_path(zone_file):
+    """Find a zone's data file. Raises if it points outside the BIND directories."""
+    if not zone_file:
+        raise RuntimeError("Zone has no file")
     if os.path.isabs(zone_file):
-        return zone_file
-    path = f"{BIND_CONF_DIR}/{zone_file}"
-    if os.path.exists(path):
-        return path
-    path = f"{ZONE_DIR}/{zone_file}"
-    if os.path.exists(path):
-        return path
-    path = f"{ZONE_CACHE_DIR}/{zone_file}"
-    if os.path.exists(path):
-        return path
-    return f"{ZONE_DIR}/{zone_file}"
+        return _safe_path(zone_file)
+    for base in (BIND_CONF_DIR, ZONE_DIR, ZONE_CACHE_DIR):
+        path = f"{base}/{zone_file}"
+        if os.path.exists(path):
+            return _safe_path(path)
+    return _safe_path(f"{ZONE_DIR}/{zone_file}")
+
+
+def _zone_path_or_none(zone_file):
+    try:
+        return _resolve_zone_path(zone_file)
+    except RuntimeError:
+        return None
 
 
 def get_zone_file(zone_name):
@@ -259,13 +336,19 @@ def build_zone_file(zone_name, records, soa=None, ttl=3600, origin=None):
 
 # ── Zone Management ─────────────────────────────────────────────────────────
 
+_ZONE_TYPES = {"master", "primary", "slave", "secondary", "forward", "stub", "hint"}
+
+
 def add_zone(zone_name, zone_type="master", records=None, body=None, ttl=3600):
+    _require_zone_name(zone_name)
+    if zone_type not in _ZONE_TYPES:
+        raise RuntimeError(f"Invalid zone type: {zone_type!r}")
     zones = get_zones()
     if any(z["name"] == zone_name for z in zones):
         raise RuntimeError(f"Zone {zone_name} already exists")
 
-    zone_file = f"db.{zone_name}"
-    zone_path = f"{ZONE_DIR}/{zone_file}"
+    zone_file = f"db.{zone_name.rstrip('.')}"
+    zone_path = _safe_path(f"{ZONE_DIR}/{zone_file}")
 
     if body is not None and body.strip():
         content = body
@@ -299,9 +382,8 @@ def validate_zone_body(zone_name, body):
     try:
         with os.fdopen(fd, "w") as f:
             f.write(body)
-        out, err, rc = _run(
-            f"{_sudo()}named-checkzone {shlex.quote(zone_name)} {shlex.quote(tmp)}"
-        )
+        _require_zone_name(zone_name)
+        out, err, rc = _run(_sudo() + ["named-checkzone", zone_name, tmp])
     finally:
         try:
             os.remove(tmp)
@@ -332,9 +414,10 @@ def remove_zone(zone_name):
         _write_file(NAMED_CONF_DEFAULT_ZONES, new_defaults_conf)
 
     if zone["file"]:
-        fpath = _resolve_zone_path(zone['file'])
-        if os.path.exists(fpath) and (fpath.startswith(BIND_CONF_DIR) or fpath.startswith(ZONE_DIR)):
-            _run(f"{_sudo()}rm {fpath}")
+        # Only delete files inside the BIND directories; anything else is left alone.
+        fpath = _zone_path_or_none(zone['file'])
+        if fpath and os.path.isfile(fpath):
+            _remove_file(fpath)
 
     rndc("reload")
     return True
@@ -516,7 +599,7 @@ def reload_config():
 
 
 def reload_zone(zone_name):
-    return rndc(f"reload zone {zone_name}")
+    return rndc("reload", _require_zone_name(zone_name))
 
 
 def flush_cache():
@@ -524,7 +607,7 @@ def flush_cache():
 
 
 def get_stats():
-    out, _, rc = _run(_rndc_cmd("stats"))
+    _run(_rndc_cmd("stats"))
     stats_file = "/var/cache/bind/named.stats"
     content = _read_file(stats_file)
     return content
@@ -568,8 +651,7 @@ def get_status_structured():
 
 
 def query_log(status=True):
-    cmd = "querylog on" if status else "querylog off"
-    return rndc(cmd)
+    return rndc("querylog", "on" if status else "off")
 
 
 # ── Logs ────────────────────────────────────────────────────────────────────
@@ -577,20 +659,30 @@ def query_log(status=True):
 def get_logs(lines=100, query=""):
     out = ""
     log_file = os.environ.get("LOG_FILE", "").strip()
+    try:
+        lines = max(1, min(int(lines), 10000))
+    except (TypeError, ValueError):
+        lines = 100
+    n = str(lines)
     candidates = []
     if log_file:
-        candidates.append(("LOG_FILE", f"tail -n {lines} {log_file}"))
+        candidates.append(("LOG_FILE", ["tail", "-n", n, "--", log_file], None))
     else:
         candidates = [
-            ("journalctl", f"{_sudo()}journalctl -u named --no-pager -n {lines}"),
-            ("syslog", f"{_sudo()}tail -n {lines} /var/log/syslog 2>/dev/null | grep -i named"),
-            ("bind lib log", "tail -n {0} /var/lib/bind/named.log 2>/dev/null".format(lines)),
-            ("bind var log", "tail -n {0} /var/log/bind/named.log 2>/dev/null".format(lines)),
+            ("journalctl", _sudo() + ["journalctl", "-u", "named", "--no-pager", "-n", n], None),
+            ("syslog", _sudo() + ["tail", "-n", n, "--", "/var/log/syslog"], "named"),
+            ("bind lib log", ["tail", "-n", n, "--", "/var/lib/bind/named.log"], None),
+            ("bind var log", ["tail", "-n", n, "--", "/var/log/bind/named.log"], None),
         ]
 
     last_err = ""
-    for name, cmd in candidates:
-        o, e, _ = _run(cmd)
+    for name, cmd, grep in candidates:
+        try:
+            o, e, _ = _run(cmd)
+        except RuntimeError as exc:
+            o, e = "", str(exc)
+        if o and grep:
+            o = "\n".join(ln for ln in o.splitlines() if grep in ln.lower())
         if o:
             out = o
             break
@@ -613,7 +705,7 @@ def get_logs(lines=100, query=""):
 # ── Validation ──────────────────────────────────────────────────────────────
 
 def check_config():
-    out, err, rc = _run(f"{_sudo()}named-checkconf {NAMED_CONF}")
+    out, err, rc = _run(_sudo() + ["named-checkconf", NAMED_CONF])
     return {"valid": rc == 0, "error": err or out}
 
 
@@ -623,8 +715,9 @@ def check_zone(zone_name):
     if not zone:
         raise RuntimeError(f"Zone {zone_name} not found")
 
+    _require_zone_name(zone_name)
     zone_path = _resolve_zone_path(zone['file'])
-    out, err, rc = _run(f"{_sudo()}named-checkzone {zone_name} {zone_path}")
+    out, err, rc = _run(_sudo() + ["named-checkzone", zone_name, zone_path])
     return {"valid": rc == 0, "output": out, "error": err}
 
 
@@ -654,8 +747,8 @@ def backup_data():
 
         seen = set()
         for zone in get_zones():
-            fpath = _resolve_zone_path(zone['file'])
-            if not os.path.exists(fpath) or fpath in seen:
+            fpath = _zone_path_or_none(zone['file'])
+            if not fpath or not os.path.exists(fpath) or fpath in seen:
                 continue
             seen.add(fpath)
             info = tarfile.TarInfo(name=f"zones/{os.path.basename(fpath)}")
@@ -672,13 +765,18 @@ def backup_data():
     return buf.getvalue()
 
 
+_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+
+
 def _restore_zone_path(basename):
     """Match a backed-up zone file to the path an existing zone uses, else BIND_CONF_DIR."""
+    if not _SAFE_BASENAME_RE.match(basename):
+        raise RuntimeError(f"Backup contains an unsafe zone file name: {basename!r}")
     for zone in get_zones():
-        fpath = _resolve_zone_path(zone['file'])
-        if os.path.basename(fpath) == basename:
+        fpath = _zone_path_or_none(zone['file'])
+        if fpath and os.path.basename(fpath) == basename:
             return fpath
-    return f"{BIND_CONF_DIR}/{basename}"
+    return _safe_path(f"{BIND_CONF_DIR}/{basename}")
 
 
 def restore_backup(data):
@@ -702,7 +800,17 @@ def restore_backup(data):
         return prefixed if prefixed in member_data else None
 
     # Map zone file basenames -> real zone names so named-checkzone can validate.
-    basename_to_zone = {os.path.basename(_resolve_zone_path(z['file'])): z['name'] for z in get_zones()}
+    basename_to_zone = {}
+    for z in get_zones():
+        p = _zone_path_or_none(z['file'])
+        if p:
+            basename_to_zone[os.path.basename(p)] = z['name']
+
+    # Resolve (and validate) every destination before anything is written.
+    zone_dests = {}
+    for arc in member_data:
+        if arc.startswith("zones/") and arc != "zones/":
+            zone_dests[arc] = _restore_zone_path(os.path.basename(arc))
 
     # Snapshot everything we are about to overwrite so we can roll back.
     backup_dir = Path(f"/tmp/bind_ui_restore_{os.getpid()}")
@@ -719,10 +827,8 @@ def restore_backup(data):
         target_map.append((path, member_data[arc]))
 
     zone_map = []
-    for arc, payload in member_data.items():
-        if not arc.startswith("zones/") or arc == "zones/":
-            continue
-        dest = _restore_zone_path(os.path.basename(arc))
+    for arc, dest in zone_dests.items():
+        payload = member_data[arc]
         if os.path.exists(dest):
             shutil.copy2(dest, backup_dir / f"zone-{os.path.basename(arc)}")
         zone_map.append((dest, payload))
@@ -742,7 +848,10 @@ def restore_backup(data):
         warnings = []
         for dest, _ in zone_map:
             zname = basename_to_zone.get(os.path.basename(dest)) or os.path.basename(dest).removeprefix("db.")
-            out, err, rc = _run(f"{_sudo()}named-checkzone {shlex.quote(zname)} {shlex.quote(dest)}")
+            if not valid_zone_name(zname):
+                warnings.append(f"{os.path.basename(dest)}: cannot infer a zone name to check it")
+                continue
+            out, err, rc = _run(_sudo() + ["named-checkzone", zname, dest])
             if rc != 0:
                 warnings.append(f"{zname}: {(err or out).strip()}")
 
@@ -754,14 +863,27 @@ def restore_backup(data):
 
 # ── Dig ─────────────────────────────────────────────────────────────────────
 
+_DIG_QUERY_RE = re.compile(r"^[A-Za-z0-9_*][A-Za-z0-9._:*/-]*$")
+_DIG_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,15}$")
+_DIG_SERVER_RE = re.compile(r"^[A-Za-z0-9_:][A-Za-z0-9.:_-]*$")
+
+
 def dig(query, rtype="A", server=None):
+    # Each value must start with a letter/digit so dig never reads it as an
+    # option (e.g. "-f /etc/bind/rndc.key"), and dig runs without sudo.
+    query = (query or "").strip()
+    rtype = (rtype or "A").strip()
     server = (server or "").strip()
-    at_flag = ""
+    if len(query) > 255 or not _DIG_QUERY_RE.match(query):
+        raise RuntimeError("Invalid query: use a domain name or IP address")
+    if not _DIG_TYPE_RE.match(rtype):
+        raise RuntimeError("Invalid record type")
+    cmd = ["dig"]
     if server:
-        if not re.match(r'^[A-Za-z0-9.:_-]+$', server):
+        if len(server) > 255 or not _DIG_SERVER_RE.match(server):
             raise RuntimeError("Invalid nameserver")
-        at_flag = f"@{server} "
-    cmd = f"{_sudo()}dig {at_flag}{shlex.quote(query)} {shlex.quote(rtype)} +time=3 +tries=1 +nocmd +nostats"
+        cmd.append(f"@{server}")
+    cmd += [query, rtype, "+time=3", "+tries=1", "+nocmd", "+nostats"]
     out, err, rc = _run(cmd, check=False)
     return {
         "query": query,

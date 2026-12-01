@@ -193,11 +193,10 @@ Two containers, one command: the official `internetsystemsconsortium/bind9` imag
 docker compose -f docker-compose.yml up -d
 ```
 
-> **Production note:** a pre-generated `rndc.key` ships under `docker/bind/`.
-> Regenerate it before exposing anything:
-> ```bash
-> rndc-confgen -a -c docker/bind/rndc.key && chmod 644 docker/bind/rndc.key
-> ```
+> **rndc key:** `install.sh` generates a unique `rndc.key` inside `bind9-vol`
+> on every install; no key ships in the repo. Older releases committed a
+> shared key; re-running `install.sh` detects it and replaces it, and also
+> restricts the rndc `controls` allow-list to loopback + private networks.
 
 ### Option 2 — Host BIND + Docker
 Run only the API image and point it at BIND that already runs on the host (or elsewhere). The compose file mounts the host's `/etc/bind` into the container and manages `named` over the rndc TCP channel:
@@ -250,14 +249,17 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 | `RNDC_PORT` | `953` | rndc TCP port when `RNDC_HOST` is set |
 | `RNDC_KEY` | `$BIND_CONF_DIR/rndc.key` | rndc key file path |
 | `LOG_FILE` | *(auto)* | Path to a BIND log file to tail (containers) instead of `journalctl` |
-| `WEBUI_PASSWORD` | *(empty = auth off)* | Shared password. **The webui facade must use the same value** so it can log in automatically. |
-| `SECRET_KEY` | *(dev default)* | Secret used to sign the session cookie; set a random value |
+| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Shared password. **The webui facade must use the same value** so it can log in automatically. |
+| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
+| `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
+| `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for login lockout |
 | `SERVICE_NAME` | `bind9-webui` | Label on exported metrics |
 
 > **Access protection:** set `WEBUI_PASSWORD` to require a password. The facade
 > calls `/api/login` with this shared password on its own session and retries
 > once on a 401, so you never type the password in the browser twice. If the
-> variable is empty, authentication is disabled entirely.
+> variable is empty, every API call returns 503 until you set it (or set
+> `ALLOW_NO_AUTH=true` to run without authentication on purpose).
 
 ---
 
@@ -267,7 +269,8 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 - Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block).
 - rndc control channel is locked to loopback + private Docker subnets when the installer configures TCP.
 - Restore writes go through the same validation gates BIND itself uses (`named-checkconf` / `named-checkzone`).
-- `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth when a password is set.
+- `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth.
+- No command runs through a shell; zone file paths are confined to the BIND directories (`BIND_CONF_DIR`, `ZONE_DIR`, `/var/cache/bind`, `/var/lib/bind`, `/var/named`), and zone names, restore archive names and `dig` arguments are validated.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---

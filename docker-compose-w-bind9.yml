@@ -26,7 +26,9 @@ services:
       # port 53 instead, map "53:53/udp" and "53:53/tcp" here.
       - "5353:53/udp"
       - "5353:53/tcp"
-      - "9353:953"              # rndc control channel for the web-UI container
+      # rndc control channel, host loopback only. The web-UI container reaches
+      # it over the compose network (bind9:953) and does not need this mapping.
+      - "127.0.0.1:9353:953"
     volumes:
       - bind9-vol:/etc/bind          # the whole BIND config directory in one volume
       - bind-logs:/var/log/bind      # named.log read by the web UI

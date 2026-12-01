@@ -133,7 +133,7 @@ ensure_mode_files() {
     else
       die "curl or wget is required to fetch docker-compose.yml"
     fi
-    for f in named.conf named.conf.options named.conf.local named.conf.default-zones rndc.key root.hints db.local db.127 db.0 db.255; do
+    for f in named.conf named.conf.options named.conf.local named.conf.default-zones root.hints db.local db.127 db.0 db.255; do
       [ -f "$DIR/docker/bind/$f" ] || fetch_file "docker/bind/$f"
     done
   else
@@ -433,6 +433,42 @@ seed_bind_volume() {
   else
     ok "bind9-vol already initialized"
   fi
+  harden_bind_volume
+}
+
+# sha256 of the rndc secret that older releases shipped in docker/bind/rndc.key.
+# That key was public, so any volume still using it gets a fresh one.
+LEAKED_RNDC_SECRET_SHA256="51c68062fc10dc6b76d60ec92d51e1680b364ad6dc0266950eba3447139f35dd"
+
+harden_bind_volume() {
+  # Runs on every install, so volumes seeded by older releases are fixed too:
+  #  - generate a per-install rndc key if missing or still the leaked one
+  #  - restrict the rndc controls allow-list (older configs used 'any')
+  info "Checking rndc key and control channel in bind9-vol"
+  docker run --rm --entrypoint sh \
+    -e LEAKED="$LEAKED_RNDC_SECRET_SHA256" \
+    -v bind9-vol:/etc/bind \
+    internetsystemsconsortium/bind9:9.18 -c '
+      set -e
+      key=/etc/bind/rndc.key
+      cur=""
+      if [ -f "$key" ]; then
+        cur=$(sed -n "s/.*secret \"\([^\"]*\)\".*/\1/p" "$key" | tr -d "\r\n" | sha256sum | cut -d" " -f1)
+      fi
+      if [ ! -s "$key" ] || [ "$cur" = "$LEAKED" ]; then
+        rm -f "$key"
+        rndc-confgen -a -k rndc-key -c "$key" >/dev/null 2>&1
+        echo "    generated a new rndc key"
+      fi
+      chown 0:53 "$key"
+      chmod 640 "$key"
+      conf=/etc/bind/named.conf
+      if grep -Eq "allow[[:space:]]*\{[[:space:]]*any;[[:space:]]*\}[[:space:]]*keys" "$conf"; then
+        sed -i -E "s/allow[[:space:]]*\{[[:space:]]*any;[[:space:]]*\}[[:space:]]*keys/allow { 127.0.0.1; ::1; 10.0.0.0\/8; 172.16.0.0\/12; 192.168.0.0\/16; } keys/" "$conf"
+        echo "    restricted rndc controls allow-list to loopback + private networks"
+      fi
+    ' || die "Could not prepare the rndc key in bind9-vol"
+  ok "rndc key is unique to this install"
 }
 
 mode_docker_full() {

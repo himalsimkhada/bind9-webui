@@ -193,7 +193,7 @@ def test_restore_rejects_tarball_without_named_conf(monkeypatch, tmp_path):
 def test_dig_no_server_omits_at_flag(monkeypatch):
     captured = {}
     monkeypatch.setattr(bm, "_run", lambda cmd, check=False: captured.__setitem__("cmd", cmd) or ("answer", "", 0))
-    monkeypatch.setattr(bm, "_sudo", lambda: "")
+    monkeypatch.setattr(bm, "_sudo", lambda: [])
     out = bm.dig("example.com", "MX")
     assert "@" not in captured["cmd"]
     assert "example.com" in captured["cmd"]
@@ -204,6 +204,102 @@ def test_dig_no_server_omits_at_flag(monkeypatch):
 def test_dig_with_server_uses_at_flag(monkeypatch):
     captured = {}
     monkeypatch.setattr(bm, "_run", lambda cmd, check=False: captured.__setitem__("cmd", cmd) or ("answer", "", 0))
-    monkeypatch.setattr(bm, "_sudo", lambda: "")
+    monkeypatch.setattr(bm, "_sudo", lambda: [])
     bm.dig("example.com", "A", "8.8.8.8")
-    assert "dig @8.8.8.8 example.com A " in captured["cmd"]
+    assert captured["cmd"][:4] == ["dig", "@8.8.8.8", "example.com", "A"]
+
+# ── Hardening: no shell, path and argument validation ──────────────────────
+
+def test_run_refuses_shell_strings():
+    with pytest.raises(TypeError):
+        bm._run("rndc status; id")
+
+
+@pytest.mark.parametrize("query,rtype", [
+    ("-f/etc/bind/rndc.key", "A"),
+    ("example.com", "-f"),
+    ("example.com; id", "A"),
+    ("", "A"),
+])
+def test_dig_rejects_option_and_shell_injection(monkeypatch, query, rtype):
+    monkeypatch.setattr(bm, "_run", lambda *a, **k: pytest.fail("dig must not run"))
+    with pytest.raises(RuntimeError):
+        bm.dig(query, rtype)
+
+
+def test_dig_rejects_bad_server(monkeypatch):
+    monkeypatch.setattr(bm, "_run", lambda *a, **k: pytest.fail("dig must not run"))
+    with pytest.raises(RuntimeError, match="nameserver"):
+        bm.dig("example.com", "A", "-x")
+
+
+@pytest.fixture()
+def bind_dirs(monkeypatch, tmp_path):
+    conf = tmp_path / "bind"
+    zones = conf / "zones"
+    zones.mkdir(parents=True)
+    monkeypatch.setattr(bm, "BIND_CONF_DIR", str(conf))
+    monkeypatch.setattr(bm, "ZONE_DIR", str(zones))
+    monkeypatch.setattr(bm, "ZONE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(bm, "_allowed_roots",
+                        lambda: [os.path.realpath(str(conf)), os.path.realpath(str(tmp_path / "cache"))])
+    return conf
+
+
+def test_safe_path_rejects_paths_outside_bind_dirs(bind_dirs, tmp_path):
+    assert bm._safe_path(str(bind_dirs / "zones" / "db.x")).endswith("db.x")
+    for bad in (str(tmp_path / "elsewhere"), str(bind_dirs / ".." / "escape"),
+                str(bind_dirs) + "foo/db.x"):
+        with pytest.raises(RuntimeError, match="outside the BIND directories"):
+            bm._safe_path(bad)
+
+
+def test_zone_file_outside_bind_dirs_is_refused(bind_dirs, tmp_path, monkeypatch):
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top secret")
+    monkeypatch.setattr(bm, "get_zones", lambda: [{"name": "evil.com", "file": str(outside)}])
+    with pytest.raises(RuntimeError, match="outside the BIND directories"):
+        bm.get_zone_file("evil.com")
+    with pytest.raises(RuntimeError, match="outside the BIND directories"):
+        bm.write_zone_file("evil.com", "x")
+
+
+def test_remove_zone_leaves_files_outside_bind_dirs(bind_dirs, tmp_path, monkeypatch):
+    outside = tmp_path / "keep.txt"
+    outside.write_text("keep me")
+    monkeypatch.setattr(bm, "get_zones", lambda: [
+        {"name": "evil.com", "file": str(outside), "protected": False, "source": "local"}])
+    monkeypatch.setattr(bm, "_write_file", lambda p, c: None)
+    monkeypatch.setattr(bm, "rndc", lambda *a: "ok")
+    monkeypatch.setattr(bm, "_run", lambda *a, **k: pytest.fail("no command should run"))
+    bm.remove_zone("evil.com")
+    assert outside.exists()
+
+
+def test_restore_rejects_unsafe_zone_member_names(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [])
+    monkeypatch.setattr(bm, "_write_file", lambda *a: pytest.fail("nothing may be written"))
+    bad = _make_tarball({"bind-config/named.conf": "options {};",
+                         "zones/x;id>pwned": "$TTL 1"})
+    with pytest.raises(RuntimeError, match="unsafe zone file name"):
+        bm.restore_backup(bad)
+
+
+@pytest.mark.parametrize("name", ["-t", "a b.com", "x;id.com", "a..com", "", "a/b.com"])
+def test_invalid_zone_names(name):
+    assert not bm.valid_zone_name(name)
+
+
+@pytest.mark.parametrize("name", ["example.com", "example.com.", "_msdcs.example.com",
+                                  "0.in-addr.arpa", ".", "localhost"])
+def test_valid_zone_names(name):
+    assert bm.valid_zone_name(name)
+
+
+def test_add_zone_rejects_bad_name_and_type(monkeypatch):
+    monkeypatch.setattr(bm, "get_zones", lambda: [])
+    monkeypatch.setattr(bm, "_write_file", lambda *a: pytest.fail("nothing may be written"))
+    with pytest.raises(RuntimeError, match="Invalid zone name"):
+        bm.add_zone('x"; }; include "/etc/shadow')
+    with pytest.raises(RuntimeError, match="Invalid zone type"):
+        bm.add_zone("ok.com", zone_type="master; also-notify")
