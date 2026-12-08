@@ -33,6 +33,8 @@ enc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 print("::error title=%s::%s" % (enc(t).replace(":", "%3A").replace(",", "%2C"), enc(m)))' "$1" "$2"
 }
 fail() { printf '  FAIL %s\n' "$*" >&2; annotate "integration test failed" "$*"; exit 1; }
+# A command that fails outside fail() (set -e) is reported with its line.
+trap 'annotate "integration test failed" "line $LINENO: $BASH_COMMAND"' ERR
 
 if [ "${CI:-}" != "true" ]; then
   if docker volume inspect bind9-vol >/dev/null 2>&1 || docker inspect bind9 >/dev/null 2>&1; then
@@ -48,7 +50,11 @@ cleanup() {
     docker logs bind9-webui >&2 2>&1 || true
     docker logs bind9 >&2 2>&1 || true
     annotate "bind9-webui container log" "$(docker logs --tail 40 bind9-webui 2>&1 || echo 'no container')"
-    annotate "bind9 container log" "$(docker logs --tail 40 bind9 2>&1 || echo 'no container')"
+    annotate "bind9 container log" "$(docker logs --tail 40 bind9 2>&1 || echo 'no container') (end of log)"
+    annotate "named.log and named-checkconf" "$(docker run --rm --entrypoint sh -v bind-logs:/var/log/bind \
+      -v bind9-vol:/etc/bind internetsystemsconsortium/bind9:9.18 -c \
+      'tail -n 25 /var/log/bind/named.log 2>&1; echo "--- named-checkconf:"; named-checkconf -z /etc/bind/named.conf 2>&1 | tail -n 15' 2>&1)"
+    annotate "containers" "$(docker ps -a --format '{{.Names}} {{.Status}} {{.Networks}}' 2>&1; docker inspect -f '{{.Name}} restarts={{.RestartCount}} exit={{.State.ExitCode}} err={{.State.Error}} oom={{.State.OOMKilled}}' bind9 2>&1)"
   fi
   (cd "$WORK" && docker compose down >/dev/null 2>&1) || true
   docker rm -f bind9 bind9-webui >/dev/null 2>&1 || true

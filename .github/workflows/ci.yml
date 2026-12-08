@@ -35,7 +35,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q
+      - name: python -m pytest
+        run: |
+          set -o pipefail
+          python -m pytest -q -rf --tb=short 2>&1 | tee pytest.log
+      - name: Report test failures as annotations
+        if: failure()
+        run: |
+          python - <<'PY'
+          import re
+          log = open("pytest.log").read()
+          for line in re.findall(r"^(?:FAILED|ERROR) .*$", log, re.M)[:10]:
+              print("::error title=pytest::" + line.replace("%", "%25"))
+          tail = "\n".join(log.splitlines()[-40:])
+          print("::error title=pytest output::" + tail.replace("%", "%25").replace("\n", "%0A"))
+          PY
 
   integration:
     runs-on: ubuntu-latest
