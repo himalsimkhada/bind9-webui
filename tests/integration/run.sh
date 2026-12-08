@@ -24,7 +24,15 @@ VERSION="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' app.py)"
 ZONE="ci-test.example"
 
 pass() { printf '  ok   %s\n' "$*"; }
-fail() { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+# On GitHub Actions, also report a failure as an error annotation: those are
+# readable on the run page (and through the API) without downloading logs.
+annotate() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  python3 -c 'import sys; t, m = sys.argv[1], sys.argv[2][-3500:]
+enc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+print("::error title=%s::%s" % (enc(t).replace(":", "%3A").replace(",", "%2C"), enc(m)))' "$1" "$2"
+}
+fail() { printf '  FAIL %s\n' "$*" >&2; annotate "integration test failed" "$*"; exit 1; }
 
 if [ "${CI:-}" != "true" ]; then
   if docker volume inspect bind9-vol >/dev/null 2>&1 || docker inspect bind9 >/dev/null 2>&1; then
@@ -39,6 +47,8 @@ cleanup() {
     echo "--- container logs" >&2
     docker logs bind9-webui >&2 2>&1 || true
     docker logs bind9 >&2 2>&1 || true
+    annotate "bind9-webui container log" "$(docker logs --tail 40 bind9-webui 2>&1 || echo 'no container')"
+    annotate "bind9 container log" "$(docker logs --tail 40 bind9 2>&1 || echo 'no container')"
   fi
   (cd "$WORK" && docker compose down >/dev/null 2>&1) || true
   docker rm -f bind9 bind9-webui >/dev/null 2>&1 || true
@@ -90,8 +100,9 @@ rm -f "$WORK/.env"
   # installer's `docker compose pull` cannot find it in a registry and
   # carries on with the local one.
   export BIND9_MODE=1 BIND9_YES=n BIND9_WEBUI_IMAGE="$IMAGE"
-  ./install.sh
-) || fail "install.sh failed"
+  ./install.sh > "$WORK/install.log" 2>&1
+) || { cat "$WORK/install.log" >&2; fail "install.sh failed: $(tail -n 30 "$WORK/install.log")"; }
+cat "$WORK/install.log"
 TOKEN="$(sed -n 's/^API_TOKEN=//p' "$WORK/.env" | tail -n1)"
 [ "${#TOKEN}" -ge 32 ] || fail "install.sh did not write an API token to .env"
 pass "install.sh wrote a ${#TOKEN}-character API token"
