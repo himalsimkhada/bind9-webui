@@ -26,7 +26,7 @@ services:
     container_name: bind9-webui
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:5000/api/session"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -40,8 +40,7 @@ services:
       BIND_CONF_DIR: /etc/bind
       ZONE_DIR: /etc/bind
       LOG_FILE: ${LOG_FILE:-/var/log/bind/named.log}
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
-      SECRET_KEY: ${SECRET_KEY:-}
+      API_TOKEN: ${API_TOKEN:-}  # bearer token the webui portal sends
     extra_hosts:
       # Make host.docker.internal resolve to the Docker host gateway, so
       # RNDC_HOST=host.docker.internal reaches host/remote BIND on TCP 953.

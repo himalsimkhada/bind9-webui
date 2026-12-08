@@ -1,4 +1,4 @@
-"""Tests for the Flask app: auth, lockout, and the new API surfaces."""
+"""Tests for the Flask app: token auth and the API surfaces."""
 import io
 import json
 import os
@@ -10,21 +10,20 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as a  # noqa: E402
 
-PASSWORD = "test-password-123"
+TOKEN = "t" * 64
 
 
 @pytest.fixture()
 def client():
-    a.WEBUI_PASSWORD = PASSWORD
+    a.API_TOKEN = TOKEN
     a.ALLOW_NO_AUTH = False
-    a._login_failures.clear()
-    a._login_locked_until.clear()
     a.app.config["TESTING"] = True
     return a.app.test_client()
 
 
-def _login(client, password=PASSWORD, remember=False):
-    return client.post("/api/login", json={"password": password, "remember": remember})
+def _auth(client, token=TOKEN):
+    """Send the bearer token on every later request from this client."""
+    client.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
 
 
 # ── Authentication ──────────────────────────────────────────────────────
@@ -32,58 +31,49 @@ def _login(client, password=PASSWORD, remember=False):
 def test_api_requires_auth(client):
     r = client.get("/api/zones")
     assert r.status_code == 401
-    assert r.get_json()["error"] == "Unauthorized"
+    assert r.get_json()["error"].startswith("Unauthorized")
+    assert r.headers["WWW-Authenticate"] == "Bearer"
 
 
-def test_login_wrong_password(client):
-    r = _login(client, password="wrong")
-    assert r.status_code == 401
+def test_valid_token_is_accepted(client, monkeypatch):
+    monkeypatch.setattr(a.bm, "get_zones", lambda: [])
+    _auth(client)
+    assert client.get("/api/zones").status_code == 200
 
 
-def test_login_ok_and_session(client):
-    r = _login(client)
+@pytest.mark.parametrize("header", [
+    "Bearer wrong-token",
+    "Bearer ",
+    "Basic dXNlcjpwYXNz",
+    TOKEN,
+    "Bearer " + TOKEN + "x",
+    "Bearer pässwörd",
+])
+def test_bad_authorization_headers_are_rejected(client, header):
+    assert client.get("/api/zones", headers={"Authorization": header}).status_code == 401
+
+
+def test_auth_check_endpoint(client):
+    assert client.get("/api/auth/check").status_code == 401
+    _auth(client)
+    r = client.get("/api/auth/check")
     assert r.status_code == 200
-    assert r.get_json()["data"]["auth"] is True
-    r = client.get("/api/session")
-    assert r.get_json()["data"]["auth"] is True
+    assert r.get_json()["data"] == {"auth": True, "service": "bind9-webui"}
 
 
-def test_logout_clears_session(client):
-    _login(client)
-    client.post("/api/logout")
-    r = client.get("/api/session")
-    assert r.get_json()["data"]["auth"] is False
+def test_password_login_is_gone(client):
+    _auth(client)
+    assert client.post("/api/login", json={"password": "x"}).status_code == 404
+    assert client.get("/api/session").status_code == 404
+    assert client.post("/api/logout").status_code == 404
 
 
-def test_auth_disabled_when_no_password_and_opted_out(client):
-    a.WEBUI_PASSWORD = ""
+def test_auth_disabled_when_no_token_and_opted_out(client):
+    a.API_TOKEN = ""
     a.ALLOW_NO_AUTH = True
-    r = client.get("/api/session")
-    assert r.get_json()["data"]["auth_required"] is False
+    assert client.get("/").get_json()["auth_required"] is False
     r = client.get("/api/zones")
     assert r.status_code in (200, 400)  # bypasses the 401 gate entirely
-
-
-def test_lockout_after_failures(client):
-    for _ in range(5):
-        _login(client, password="wrong")
-    r = _login(client, password=PASSWORD)  # correct password but locked out
-    assert r.status_code == 429
-    assert "Too many failed attempts" in r.get_json()["error"]
-    # still locked for subsequent tries
-    r = client.get("/api/session")
-    assert r.get_json()["data"]["auth"] is False
-
-
-def test_success_resets_lockout(client):
-    _login(client, password="wrong")
-    _login(client, password="wrong")
-    r = _login(client, password=PASSWORD)
-    assert r.status_code == 200
-    for _ in range(4):
-        _login(client, password="wrong")
-    r = _login(client, password="wrong")
-    assert r.status_code == 401  # not locked because failures were pruned, limit not hit yet
 
 
 # ── Backup ──────────────────────────────────────────────────────────────
@@ -95,7 +85,7 @@ def test_backup_requires_auth(client):
 
 def test_backup_returns_gzip(client, monkeypatch):
     monkeypatch.setattr(a.bm, "backup_data", lambda: b"\x1f\x8b-fake-bytes")
-    _login(client)
+    _auth(client)
     r = client.get("/api/backup")
     assert r.status_code == 200
     assert r.mimetype == "application/gzip"
@@ -103,7 +93,7 @@ def test_backup_returns_gzip(client, monkeypatch):
 
 
 def test_restore_calls_backend(client, monkeypatch):
-    _login(client)
+    _auth(client)
     calls = {}
 
     def fake_restore(data, **kwargs):
@@ -118,7 +108,7 @@ def test_restore_calls_backend(client, monkeypatch):
 
 
 def test_restore_too_large_is_json_413(client, monkeypatch):
-    _login(client)
+    _auth(client)
     monkeypatch.setitem(a.app.config, "MAX_CONTENT_LENGTH", 1024)
     r = client.post("/api/restore", data={"file": (io.BytesIO(b"x" * 4096), "backup.tar.gz")},
                     content_type="multipart/form-data")
@@ -127,7 +117,7 @@ def test_restore_too_large_is_json_413(client, monkeypatch):
 
 
 def test_restore_missing_file(client):
-    _login(client)
+    _auth(client)
     r = client.post("/api/restore", data={}, content_type="multipart/form-data")
     assert r.status_code == 400
 
@@ -135,7 +125,7 @@ def test_restore_missing_file(client):
 # ── Dig ────────────────────────────────────────────────────────────────
 
 def test_dig_calls_backend(client, monkeypatch):
-    _login(client)
+    _auth(client)
     monkeypatch.setattr(a.bm, "dig", lambda q, rtype="A", server=None: {
         "query": q, "type": rtype, "server": server or "host", "output": "answer", "rc": 0})
     r = client.post("/api/dig", json={"q": "example.com", "type": "MX"})
@@ -146,7 +136,7 @@ def test_dig_calls_backend(client, monkeypatch):
 
 
 def test_dig_requires_query(client):
-    _login(client)
+    _auth(client)
     r = client.post("/api/dig", json={})
     assert r.status_code == 400
 
@@ -154,7 +144,7 @@ def test_dig_requires_query(client):
 # ── Zone create / preview wizard ───────────────────────────────────────
 
 def test_zone_preview_returns_body(client):
-    _login(client)
+    _auth(client)
     r = client.post("/api/zone/preview", json={
         "name": "example.com",
         "ttl": 3600,
@@ -168,7 +158,7 @@ def test_zone_preview_returns_body(client):
 
 
 def test_zone_create_rejects_invalid_name(client):
-    _login(client)
+    _auth(client)
     r = client.post("/api/zone", json={"name": "bad name!",
                                        "ttl": 3600,
                                        "records": []})
@@ -177,7 +167,7 @@ def test_zone_create_rejects_invalid_name(client):
 
 
 def test_zone_create_raw_valid_body(client, monkeypatch):
-    _login(client)
+    _auth(client)
     calls = {}
     monkeypatch.setattr(a.bm, "validate_zone_body",
                         lambda name, body: {"valid": True, "output": "OK", "error": ""})
@@ -194,7 +184,7 @@ def test_zone_create_raw_valid_body(client, monkeypatch):
 
 
 def test_zone_create_raw_invalid_body(client, monkeypatch):
-    _login(client)
+    _auth(client)
     monkeypatch.setattr(a.bm, "validate_zone_body",
                         lambda name, body: {"valid": False, "output": "", "error": "bad zone file"})
 
@@ -240,8 +230,8 @@ def test_metrics_requires_auth(client):
     assert r.status_code == 401
 
 
-def test_metrics_after_login(client):
-    _login(client)
+def test_metrics_with_token(client):
+    _auth(client)
     r = client.get("/metrics")
     assert r.status_code == 200
     assert b"process_resident_memory_bytes" in r.data
@@ -249,54 +239,37 @@ def test_metrics_after_login(client):
 
 
 def test_metrics_open_when_auth_off(client):
-    a.WEBUI_PASSWORD = ""
+    a.API_TOKEN = ""
     a.ALLOW_NO_AUTH = True
     r = client.get("/metrics")
     assert r.status_code == 200
 
-# ── Hardening: no-password mode, secret key, proxy headers ─────────────────
+# ── Hardening: missing or weak token ──────────────────────────────────────
 
-def test_no_password_rejects_api_by_default(client):
-    a.WEBUI_PASSWORD = ""
+def test_no_token_rejects_api_by_default(client):
+    a.API_TOKEN = ""
     r = client.get("/api/zones")
     assert r.status_code == 503
-    assert "WEBUI_PASSWORD" in r.get_json()["error"]
-    r = client.get("/api/session")
-    assert r.get_json()["data"] == {"auth": False, "auth_required": True, "configured": False}
+    assert "API_TOKEN is not set" in r.get_json()["error"]
     assert client.get("/healthz").status_code == 200
 
 
-def test_secret_key_is_not_the_old_default():
-    assert a.app.secret_key != "bind9-webui-dev-secret-change-me"
-    assert len(a.app.secret_key) >= 32
+def test_short_token_is_refused(client):
+    a.API_TOKEN = "short"
+    _auth(client, "short")
+    r = client.get("/api/zones")
+    assert r.status_code == 503
+    assert "shorter than" in r.get_json()["error"]
 
 
-def test_spoofed_forwarded_for_does_not_bypass_lockout(client):
-    # Direct (untrusted) client: a new fake X-Forwarded-For on every attempt
-    # must still count against its real address.
-    env = {"REMOTE_ADDR": "203.0.113.7"}
-    for i in range(5):
-        client.post("/api/login", json={"password": "wrong"},
-                    headers={"X-Forwarded-For": f"198.51.100.{i}"}, environ_base=env)
-    r = client.post("/api/login", json={"password": PASSWORD},
-                    headers={"X-Forwarded-For": "198.51.100.99"}, environ_base=env)
-    assert r.status_code == 429
-
-
-def test_client_ip_from_trusted_proxy_uses_rightmost_untrusted_hop():
-    with a.app.test_request_context(
-            "/", environ_base={"REMOTE_ADDR": "172.18.0.5"},
-            headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.9"}):
-        # 1.2.3.4 was written by the client itself; 203.0.113.9 by the proxy.
-        assert a._client_ip() == "203.0.113.9"
-    with a.app.test_request_context(
-            "/", environ_base={"REMOTE_ADDR": "203.0.113.50"},
-            headers={"X-Forwarded-For": "1.2.3.4"}):
-        assert a._client_ip() == "203.0.113.50"
+def test_short_token_is_refused_even_with_opt_out(client):
+    a.API_TOKEN = "short"
+    a.ALLOW_NO_AUTH = True
+    assert client.get("/api/zones").status_code == 503
 
 
 def test_record_delete_passes_expect_to_backend(client, monkeypatch):
-    _login(client)
+    _auth(client)
     seen = {}
     monkeypatch.setattr(a.bm, "remove_record",
                         lambda zone, idx, expect=None: seen.update(zone=zone, idx=idx, expect=expect))

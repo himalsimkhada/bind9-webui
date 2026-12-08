@@ -72,16 +72,6 @@ read_input() {
   die "No terminal available and \$$var was not set (${prompt%:}). Re-run from a terminal or set the env var."
 }
 
-read_input_silent() {
-  local var="$1" prompt="${2:-}"
-  if have_tty; then
-    read -r -s -p "$prompt" "$var" < /dev/tty
-  else
-    die "No terminal available for password input. Set WEBUI_PASSWORD=... and re-run."
-  fi
-  echo ""
-}
-
 # ── Streaming bootstrap ──────────────────────────────────────────────────
 # Runs when the script is streamed (curl ... | bash) and there is no local
 # checkout: ask where to install, create that directory and fetch the files
@@ -205,26 +195,33 @@ random_secret() {
   fi
 }
 
-ask_password() {
-  # Accepts WEBUI_PASSWORD from the environment (headless runs) or prompts.
-  if [ -z "${WEBUI_PASSWORD:-}" ]; then
-    WEBUI_PASSWORD=""
-    while [ -z "$WEBUI_PASSWORD" ]; do
-      read_input_silent WEBUI_PASSWORD "    Web UI password (used to log in): "
-      if [ -z "$WEBUI_PASSWORD" ]; then
-        warn "Password cannot be empty."
-      else
-        read_input_silent WEBUI_PASSWORD_CONFIRM "    Confirm password: "
-        if [ "$WEBUI_PASSWORD" != "$WEBUI_PASSWORD_CONFIRM" ]; then
-          warn "Passwords do not match. Try again."
-          WEBUI_PASSWORD=""
-        fi
-      fi
-    done
+ensure_api_token() {
+  # The webui portal authenticates to this API with a bearer token. Keep the
+  # token from an existing .env across re-runs so the portal keeps working;
+  # otherwise take API_TOKEN from the environment, or generate one.
+  local existing=""
+  [ -f "$DIR/.env" ] && existing="$(sed -n 's/^API_TOKEN=//p' "$DIR/.env" | tail -n1)"
+  if [ -n "${API_TOKEN:-}" ]; then
+    [ "${#API_TOKEN}" -ge 32 ] || die "API_TOKEN must be at least 32 characters (openssl rand -hex 32)."
+    ok "Using API_TOKEN from the environment"
+  elif [ "${#existing}" -ge 32 ]; then
+    API_TOKEN="$existing"
+    ok "Keeping the existing API token"
   else
-    ok "Using WEBUI_PASSWORD from the environment"
+    API_TOKEN="$(random_secret)"
+    ok "Generated a new API token"
   fi
-  SECRET_KEY="$(random_secret)"
+}
+
+show_token() {
+  echo ""
+  info "Connect this API to the webui portal (Services page -> Add service):"
+  echo "    Type : bind"
+  echo "    URL  : http://host.docker.internal:5000 (portal in Docker on this host),"
+  echo "           http://127.0.0.1:5000 (portal on this host) or http://<this-host>:5000"
+  echo "    Token: $API_TOKEN"
+  echo ""
+  warn "Keep the token secret: it gives full control of BIND on this machine."
 }
 
 write_env_file() {
@@ -277,7 +274,8 @@ offer_webui_portal() {
     git clone --quiet --depth 1 "$WEBUI_REPO_URL" "$tgt"
   fi
   info "Running the webui dashboard installer (choose Docker or Manual mode)"
-  bash "$tgt/install.sh"
+  # Hand the token over so the portal is connected to this API from the start.
+  PORTAL_TOKEN_BIND="$API_TOKEN" bash "$tgt/install.sh"
   ok "webui admin dashboard installed. Open http://localhost:${WEBUI_PORT}"
 }
 
@@ -493,7 +491,7 @@ mode_docker_full() {
   ensure_mode_files 1
   ensure_docker
   seed_bind_volume
-  ask_password
+  ensure_api_token
   # DNS host port: environment > existing .env > 5353 default. Kept in .env so
   # re-running the installer never silently moves DNS off the chosen port.
   if [ -z "${DNS_PORT:-}" ] && [ -f "$DIR/.env" ]; then
@@ -504,8 +502,8 @@ mode_docker_full() {
     ''|*[!0-9]*) die "DNS_PORT must be a port number (got '$DNS_PORT')";;
   esac
   write_env_file <<EOF
-WEBUI_PASSWORD=$WEBUI_PASSWORD
-SECRET_KEY=$SECRET_KEY
+# Bearer token the webui portal sends; paste it into the portal's Services page.
+API_TOKEN=$API_TOKEN
 DNS_PORT=$DNS_PORT
 EOF
   info "Pulling the latest images"
@@ -521,6 +519,7 @@ EOF
   docker compose -f docker-compose.yml up -d
   ok "Deployed. API at http://localhost:5000 (UI lives in the webui facade)"
   ok "DNS is published on host port $DNS_PORT, all interfaces (rndc on 127.0.0.1:9353)"
+  show_token
 
   offer_webui_portal
 }
@@ -538,7 +537,7 @@ mode_host_bind_docker() {
 
   local bdir; bdir="$(bind_conf_dir)"
   local ldir; ldir="$(bind_log_dir)"
-  ask_password
+  ensure_api_token
   write_env_file <<EOF
 RNDC_HOST=host.docker.internal
 RNDC_PORT=953
@@ -546,8 +545,8 @@ BIND_HOST_DIR=$bdir
 HOST_BIND_LOG_DIR=$ldir
 LOG_FILE=$ldir/named.log
 WEBUI_PORT=5000
-WEBUI_PASSWORD=$WEBUI_PASSWORD
-SECRET_KEY=$SECRET_KEY
+# Bearer token the webui portal sends; paste it into the portal's Services page.
+API_TOKEN=$API_TOKEN
 EOF
 
   info "Starting the API container (pulls the image on first run)"
@@ -557,6 +556,7 @@ EOF
   ok "Deployed. API at http://localhost:5000 (UI lives in the webui facade)"
   ok "Mounted host BIND config from: $bdir"
   ok "Tailing logs from:             $ldir/named.log"
+  show_token
 
   offer_webui_portal
 }

@@ -1,15 +1,11 @@
 import hmac
 import io
-import ipaddress
 import logging
 import os
 import re
-import secrets
 import time
-from collections import defaultdict
-from datetime import timedelta
 
-from flask import Flask, jsonify, request, session, send_file, Response
+from flask import Flask, jsonify, request, send_file, Response
 import bind_manager as bm
 import metrics
 
@@ -21,21 +17,14 @@ def _env_flag(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-# Password gate. With no WEBUI_PASSWORD the API refuses to serve anything
-# (except probes and /api/session) unless ALLOW_NO_AUTH=true is set on purpose.
-WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
+# Who may call this API: the webui portal, which sends API_TOKEN as a bearer
+# token on every request. There is no human login here; people log in to the
+# portal, and the portal holds one token per backend. With no API_TOKEN the API
+# refuses to serve anything (except probes) unless ALLOW_NO_AUTH=true.
+API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = _env_flag("ALLOW_NO_AUTH")
+MIN_TOKEN_LENGTH = 32
 
-# Session-signing key. Never fall back to a fixed value: anyone who knows the
-# key can forge a logged-in session cookie. Without SECRET_KEY, use a random
-# per-process key (sessions then end when the process restarts).
-_secret = os.environ.get("SECRET_KEY", "").strip()
-if not _secret:
-    log.warning("SECRET_KEY is not set; using a random key, so logins reset on restart.")
-    _secret = secrets.token_hex(32)
-app.secret_key = _secret
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 # Upload limit (backups for restore). Larger requests get a 413.
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
 
@@ -45,95 +34,34 @@ def _too_large(_e):
     mb = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
     return jsonify({"ok": False, "error": f"Upload too large (limit {mb} MB, set MAX_UPLOAD_MB)"}), 413
 
-if not WEBUI_PASSWORD:
-    if ALLOW_NO_AUTH:
+
+def _token_problem():
+    """Why the API cannot authenticate anyone, or None when it can."""
+    if not API_TOKEN:
+        return "API_TOKEN is not set"
+    if len(API_TOKEN) < MIN_TOKEN_LENGTH:
+        return f"API_TOKEN is shorter than {MIN_TOKEN_LENGTH} characters"
+    return None
+
+
+def _auth_disabled():
+    return ALLOW_NO_AUTH and not API_TOKEN
+
+
+if _token_problem():
+    if _auth_disabled():
         log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach this API can control BIND.")
     else:
-        log.error("WEBUI_PASSWORD is not set: the API will reject requests. "
-                  "Set WEBUI_PASSWORD, or ALLOW_NO_AUTH=true to run without a password.")
-# "Remember me" sessions auto-logout after 30 minutes.
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
-
-# Brute-force protection: N failed logins per IP within the window = temporary lockout.
-MAX_LOGIN_FAILURES = 5
-LOGIN_FAIL_WINDOW = 900      # seconds
-LOGIN_LOCKOUT = 900          # seconds
-_login_failures = defaultdict(list)  # ip -> [timestamps]
-_login_locked_until = {}             # ip -> timestamp
+        log.error("%s: the API will reject requests. Generate one with "
+                  "`openssl rand -hex 32` and add it to this service in the webui portal.", _token_problem())
 
 
-def _parse_networks(spec):
-    nets = []
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        try:
-            nets.append(ipaddress.ip_network(part, strict=False))
-        except ValueError:
-            log.warning("Ignoring invalid TRUSTED_PROXIES entry: %s", part)
-    return nets
-
-
-# Proxies whose X-Forwarded-For header we believe (e.g. the webui facade on the
-# Docker network). Requests from anywhere else are identified by their own IP.
-TRUSTED_PROXIES = _parse_networks(os.environ.get(
-    "TRUSTED_PROXIES",
-    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-))
-
-
-def _is_trusted_proxy(addr):
-    try:
-        ip = ipaddress.ip_address(addr)
-    except ValueError:
+def _bearer_ok():
+    scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+    value = value.strip()
+    if scheme.lower() != "bearer" or not value:
         return False
-    return any(ip in net for net in TRUSTED_PROXIES)
-
-
-def _client_ip():
-    """The real client IP, used for login lockout.
-
-    X-Forwarded-For is only honoured when the request comes from a trusted
-    proxy, and it is read right to left: entries a client writes itself sit on
-    the left, so the first untrusted address from the right is the client.
-    """
-    remote = request.remote_addr or "unknown"
-    if not _is_trusted_proxy(remote):
-        return remote
-    hops = [h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",") if h.strip()]
-    for hop in reversed(hops):
-        if not _is_trusted_proxy(hop):
-            return hop
-    return hops[0] if hops else remote
-
-
-def _lockout_remaining(ip):
-    until = _login_locked_until.get(ip, 0)
-    remaining = int(until - time.time())
-    if remaining > 0:
-        return remaining
-    if until:
-        _login_locked_until.pop(ip, None)
-    return 0
-
-
-def _record_failure(ip):
-    now = time.time()
-    _login_failures[ip] = [t for t in _login_failures[ip] if now - t < LOGIN_FAIL_WINDOW]
-    _login_failures[ip].append(now)
-    if len(_login_failures[ip]) >= MAX_LOGIN_FAILURES:
-        _login_locked_until[ip] = now + LOGIN_LOCKOUT
-        _login_failures.pop(ip, None)
-
-
-def _clear_failures(ip):
-    _login_failures.pop(ip, None)
-    _login_locked_until.pop(ip, None)
-
-
-def is_authenticated():
-    return bool(session.get("auth"))
+    return hmac.compare_digest(value.encode(), API_TOKEN.encode())
 
 
 def _ok(data=None, msg=None):
@@ -180,16 +108,16 @@ def protect_endpoints():
         return None
     if request.path in OPEN_PATHS:
         return None
-    # Allow the auth endpoints only.
-    if request.endpoint in ("api_login", "api_session"):
-        return None
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
+    problem = _token_problem()
+    if problem:
+        if _auth_disabled():
             return None
-        return _err("Authentication is not configured: set WEBUI_PASSWORD "
-                    "(or ALLOW_NO_AUTH=true to run without one)", code=503)
-    if not is_authenticated():
-        return _err("Unauthorized", code=401)
+        return _err(f"Authentication is not configured: {problem} "
+                    "(or set ALLOW_NO_AUTH=true to run without one)", code=503)
+    if not _bearer_ok():
+        resp, code = _err("Unauthorized: send the API token as 'Authorization: Bearer <token>'", code=401)
+        resp.headers["WWW-Authenticate"] = "Bearer"
+        return resp, code
     return None
 
 
@@ -198,7 +126,7 @@ def index():
     return jsonify({
         "service": "bind9-webui",
         "api_only": True,
-        "auth_required": not (ALLOW_NO_AUTH and not WEBUI_PASSWORD),
+        "auth_required": not _auth_disabled(),
         "hint": "This is the API backend. Manage BIND9 from the webui facade.",
     })
 
@@ -223,48 +151,11 @@ def api_metrics():
                     mimetype="text/plain; version=0.0.4; charset=utf-8")
 
 
-# ── Authentication ──────────────────────────────────────────────────────────
+@app.route("/api/auth/check")
+def api_auth_check():
+    """Answers only past the token gate: lets the portal verify its token."""
+    return _ok({"auth": True, "service": "bind9-webui"})
 
-@app.route("/api/session")
-def api_session():
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
-            return _ok({"auth": True, "auth_required": False})
-        return _ok({"auth": False, "auth_required": True, "configured": False})
-    return _ok({"auth": is_authenticated(), "auth_required": True})
-
-
-@app.route("/api/login", methods=["POST"])
-def api_login():
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
-            return _err("Authentication is not enabled")
-        return _err("Authentication is not configured: set WEBUI_PASSWORD", code=503)
-    ip = _client_ip()
-    remaining = _lockout_remaining(ip)
-    if remaining > 0:
-        return _err(f"Too many failed attempts. Try again in {max(1, -(-remaining // 60))} minute(s).", code=429)
-    data = request.get_json(silent=True) or {}
-    password = data.get("password", "")
-    if not isinstance(password, str) or not hmac.compare_digest(
-            password.encode(), WEBUI_PASSWORD.encode()):
-        _record_failure(ip)
-        return _err("Incorrect password", code=401)
-    _clear_failures(ip)
-    session["auth"] = True
-    # Remember me -> persistent cookie that auto-expires in 30 minutes.
-    session.permanent = bool(data.get("remember", False))
-    session.permanent_session_lifetime = app.config["PERMANENT_SESSION_LIFETIME"]
-    return _ok({"auth": True, "auth_required": True})
-
-
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    session.clear()
-    return _ok(msg="Logged out")
-
-
-# ── Dashboard ───────────────────────────────────────────────────────────────
 
 @app.route("/api/status")
 def api_status():

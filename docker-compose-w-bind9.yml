@@ -40,7 +40,7 @@ services:
     container_name: bind9-webui
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:5000/api/session"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -57,8 +57,7 @@ services:
       LOG_FILE: /var/log/bind/named.log
       ZONE_DIR: /etc/bind/zones
       ZONE_OWNER: "bind:bind"   # named runs as 'bind'; make zone files writable
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
-      SECRET_KEY: ${SECRET_KEY:-}
+      API_TOKEN: ${API_TOKEN:-}  # bearer token the webui portal sends
     volumes:
       - bind9-vol:/etc/bind          # same shared BIND config directory
       - bind-logs:/var/log/bind

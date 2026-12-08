@@ -80,7 +80,7 @@ BIND runs underneath.
 
 It deals only with the same config files and the same control channel real
 admins use (`rndc`, `named-checkconf`, `named-checkzone`). The API serves JSON,
-auth-protected with the same shared password the facade uses. Your DNS setup
+protected by an API token that only the webui portal holds. Your DNS setup
 stays yours; the dashboard just makes it pleasant.
 
 ---
@@ -102,7 +102,7 @@ stays yours; the dashboard just makes it pleasant.
 | **Log viewer** | BIND log tail with line-count control and text filtering. |
 | **rndc controls** | `reload`, `flush`, `stats`, `querylog` toggle. |
 | **Probes & metrics** | `/healthz`, `/readyz` for the facade's health checks and `/metrics` (Prometheus text) for the dashboard metrics tiles. |
-| **Access protection** | Shared password (`WEBUI_PASSWORD`) with session cookie, *remember me* (30 min auto-logout), and brute-force lockout (5 failures → 15 min block). |
+| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
 | **Feather-light** | Flask + stdlib tools. No build step, no Node.js, no database — ~32 MB RAM. |
 
 ---
@@ -118,10 +118,11 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main/inst
 ```
 
 Headless/scripted runs (no terminal) can skip the prompts with env vars —
-`BIND9_MODE` (1 or 2), `TARGET_DIR` (default: `./bind9-webui`), `WEBUI_PASSWORD`:
+`BIND9_MODE` (1 or 2), `TARGET_DIR` (default: `./bind9-webui`), and optionally
+`API_TOKEN` (default: generated, and kept on re-runs):
 
 ```bash
-BIND9_MODE=1 WEBUI_PASSWORD='your-password' \
+BIND9_MODE=1 \
   curl -fsSL https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main/install.sh | bash
 ```
 
@@ -211,8 +212,8 @@ The installer detects your OS and BIND config dir (`/etc/bind` on Debian/Ubuntu,
 
 ```bash
 cp .env.example .env
-# edit .env: set WEBUI_PASSWORD (same as the webui facade) and a random
-# SECRET_KEY (openssl rand -hex 32); RNDC_HOST defaults to host.docker.internal
+# edit .env: set API_TOKEN (openssl rand -hex 32; paste the same value into the
+# portal's Services page); RNDC_HOST defaults to host.docker.internal
 chmod 600 .env
 docker compose up -d
 ```
@@ -247,7 +248,7 @@ checkout path; it reads `/etc/bind9-webui.env`):
 
 ```bash
 python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-printf 'WEBUI_PASSWORD=%s\nSECRET_KEY=%s\n' 'your-password' "$(openssl rand -hex 32)" | sudo tee /etc/bind9-webui.env
+printf 'API_TOKEN=%s\n' "$(openssl rand -hex 32)" | sudo tee /etc/bind9-webui.env   # paste this token into the portal
 sudo chmod 600 /etc/bind9-webui.env
 sed "s|__DIR__|$PWD|g" bind9-webui.service | sudo tee /etc/systemd/system/bind9-webui.service
 sudo systemctl daemon-reload && sudo systemctl enable --now bind9-webui
@@ -268,19 +269,18 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 | `RNDC_PORT` | `953` | rndc TCP port when `RNDC_HOST` is set |
 | `RNDC_KEY` | `$BIND_CONF_DIR/rndc.key` | rndc key file path |
 | `LOG_FILE` | *(auto)* | Path to a BIND log file to tail (containers) instead of `journalctl` |
-| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Shared password. **The webui facade must use the same value** so it can log in automatically. |
-| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
-| `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
-| `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for login lockout |
+| `API_TOKEN` | *(empty = API refuses requests)* | Bearer token the webui portal sends; at least 32 characters. Paste the same value into the portal's Services page. |
+| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a token on purpose (trusted networks only) |
 | `MAX_UPLOAD_MB` | `32` | Largest request body accepted (restore uploads); bigger ones get a 413 |
 | `RESTORE_MAX_MB` / `RESTORE_MAX_FILES` | `200` / `5000` | Limits on what a restore may unpack (gzip-bomb guard) |
 | `SERVICE_NAME` | `bind9-webui` | Label on exported metrics |
 
-> **Access protection:** set `WEBUI_PASSWORD` to require a password. The facade
-> calls `/api/login` with this shared password on its own session and retries
-> once on a 401, so you never type the password in the browser twice. If the
-> variable is empty, every API call returns 503 until you set it (or set
-> `ALLOW_NO_AUTH=true` to run without authentication on purpose).
+> **Access protection:** every request except `/`, `/healthz` and `/readyz`
+> must carry `Authorization: Bearer <API_TOKEN>`. The installer generates the
+> token (and keeps it on re-runs) and prints it; paste it into this service's
+> entry on the webui portal's Services page. If `API_TOKEN` is empty or shorter
+> than 32 characters, every API call returns 503 until you fix it (or set
+> `ALLOW_NO_AUTH=true`, with no token, to run without authentication on purpose).
 
 ---
 
@@ -289,8 +289,8 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 - **Firewall the API port.** Port 5000 is published on every interface by
   default. Allow only the machine running the webui facade. Anyone who gets in
   controls your DNS.
-- Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
-- Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block).
+- Authentication is a per-service bearer token (`API_TOKEN`, 32+ characters, compared in constant time). Only the webui portal holds it; there is no password login, no session and no user database here. A leaked token unlocks only this service: rotate it by changing `API_TOKEN` and the portal's entry.
+- The token travels in a header over plain HTTP. When the portal is on another machine, put TLS in front of port 5000 or keep the traffic on a private network.
 - rndc control channel is locked to loopback + private Docker subnets when the installer configures TCP.
 - The Docker BIND config answers its own zones for anyone but only recurses for loopback and private networks (`allow-recursion` / `allow-query-cache`), so it is not an open resolver. `install.sh` adds this to existing installs. If clients reach the server from other ranges (e.g. a VPN on `100.64.0.0/10`), add them to both lists in `named.conf.options`.
 - Restore writes go through the same validation gates BIND itself uses (`named-checkconf` / `named-checkzone`).
@@ -302,11 +302,15 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 
 ## API reference
 
+Every endpoint except `/`, `/healthz` and `/readyz` requires `Authorization: Bearer <API_TOKEN>`:
+
+```bash
+curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:5000/api/zones
+```
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/login` | Login with the shared password |
-| GET | `/api/session` | Auth state |
-| POST | `/api/logout` | Log out |
+| GET | `/api/auth/check` | Verify the token (the portal uses it) |
 | GET | `/api/status` | BIND9 server status (raw) |
 | GET | `/api/status/structured` | Server status (parsed key-value) |
 | GET | `/api/zones` | List all zones |
@@ -347,7 +351,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest                      # full suite, no BIND required (rndc binary faked)
 ```
 
-The suite covers auth + lockout, backup/restore, dig, the add-zone wizard
+The suite covers token auth, backup/restore, dig, the add-zone wizard
 (preview + raw validation), config file CRUD, and the metrics/health probes.
 CI runs on GitHub Actions for every push and PR.
 
@@ -381,8 +385,8 @@ The API talks to BIND through the exact same tools an admin does:
 
 Transport is chosen from the environment: with `RNDC_HOST` unset it talks to the
 local `named`; set (as in the containers) it uses that host over TCP. No database. No magic.
-The **[webui facade](https://github.com/himalsimkhada/webui)** holds the session
-with this API (shared `WEBUI_PASSWORD`), proxies every dashboard call, and
+The **[webui facade](https://github.com/himalsimkhada/webui)** holds this API's
+token (sent as `Authorization: Bearer`), proxies every dashboard call, and
 renders the BIND9 management UI in the browser.
 
 ---
