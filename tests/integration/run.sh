@@ -54,6 +54,10 @@ cleanup() {
     annotate "named.log and named-checkconf" "$(docker run --rm --entrypoint sh -v bind-logs:/var/log/bind \
       -v bind9-vol:/etc/bind internetsystemsconsortium/bind9:9.18 -c \
       'tail -n 25 /var/log/bind/named.log 2>&1; echo "--- named-checkconf:"; named-checkconf -z /etc/bind/named.conf 2>&1 | tail -n 15' 2>&1)"
+    annotate "named -g (foreground, errors to stderr)" "$(docker inspect -f 'cmd={{json .Config.Cmd}} entrypoint={{json .Config.Entrypoint}} user={{.Config.User}}' bind9 2>&1)
+$(docker run --rm --entrypoint sh -v bind-logs:/var/log/bind -v bind9-vol:/etc/bind \
+      internetsystemsconsortium/bind9:9.18 -c \
+      'id bind; ls -ld /etc/bind /etc/bind/zones /var/log/bind /var/cache/bind /run/named 2>&1; ls -l /etc/bind | head -n 20; timeout 8 named -g -u bind -c /etc/bind/named.conf 2>&1 | tail -n 30' 2>&1)"
     annotate "containers" "$(docker ps -a --format '{{.Names}} {{.Status}} {{.Networks}}' 2>&1; docker inspect -f '{{.Name}} restarts={{.RestartCount}} exit={{.State.ExitCode}} err={{.State.Error}} oom={{.State.OOMKilled}}' bind9 2>&1)"
   fi
   (cd "$WORK" && docker compose down >/dev/null 2>&1) || true
