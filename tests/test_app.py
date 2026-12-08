@@ -387,3 +387,20 @@ def test_unauthenticated_writes_never_take_the_lock(client, monkeypatch):
         assert client.post("/api/control/flush").status_code == 401
     finally:
         a._WRITE_LOCK.release()
+
+
+# ── Change log ──────────────────────────────────────────────────────────
+
+def test_changes_are_logged_with_the_portal_user(client, caplog):
+    _auth(client)
+    caplog.set_level("INFO", logger="bind9-webui")
+    client.post("/api/zone", json={}, headers={"X-Webui-User": "olivia"})
+    client.get("/api/zones", headers={"X-Webui-User": "olivia"})
+    lines = [r.getMessage() for r in caplog.records if r.name == "bind9-webui" and "by " in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("POST /api/zone -> ") and lines[0].endswith(" by olivia")
+
+
+def test_refused_requests_are_not_logged_as_changes(client, caplog):
+    caplog.set_level("INFO", logger="bind9-webui")
+    client.post("/api/zone", json={}, headers={"X-Webui-User": "mallory"})
+    assert not [r for r in caplog.records if "mallory" in r.getMessage()]

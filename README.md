@@ -102,7 +102,7 @@ stays yours; the dashboard just makes it pleasant.
 | **Log viewer** | BIND log tail with line-count control and text filtering. |
 | **rndc controls** | `reload`, `flush`, `stats`, `querylog` toggle. |
 | **Probes & metrics** | `/healthz`, `/readyz` for the facade's health checks and `/metrics` (Prometheus text) for the dashboard metrics tiles. |
-| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
+| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal, which sends the acting user in `X-Webui-User` so this service logs who made each change. |
 | **Feather-light** | Flask (served by waitress) + stdlib tools. No build step, no Node.js, no database — ~32 MB RAM. |
 
 ---
