@@ -6,6 +6,7 @@ and HTTP request counters, rendered in the Prometheus text format.
 """
 import os
 import platform
+import threading
 import time
 from collections import defaultdict
 
@@ -18,6 +19,8 @@ _HTTP_ERROR = 0
 _HTTP_BY_CODE = defaultdict(int)
 _START_TIME = time.time()
 _PROCESS_READY = True
+# Requests run on several server threads at once: guard the counters.
+_LOCK = threading.Lock()
 _PROCESS_HEALTHY = True
 
 
@@ -28,16 +31,18 @@ def set_healthy(value):
 
 def record_request_started():
     global _HTTP_ACTIVE
-    _HTTP_ACTIVE += 1
+    with _LOCK:
+        _HTTP_ACTIVE += 1
 
 
 def record_request_finished(status_code):
     global _HTTP_TOTAL, _HTTP_ACTIVE, _HTTP_ERROR
-    _HTTP_TOTAL += 1
-    _HTTP_ACTIVE = max(0, _HTTP_ACTIVE - 1)
-    _HTTP_BY_CODE[status_code] += 1
-    if status_code >= 500:
-        _HTTP_ERROR += 1
+    with _LOCK:
+        _HTTP_TOTAL += 1
+        _HTTP_ACTIVE = max(0, _HTTP_ACTIVE - 1)
+        _HTTP_BY_CODE[status_code] += 1
+        if status_code >= 500:
+            _HTTP_ERROR += 1
 
 
 def set_ready(value):
@@ -169,16 +174,19 @@ def metrics_text():
         "# HELP http_requests_total Total HTTP requests served.",
         "# TYPE http_requests_total counter",
     ]
-    for code in sorted(_HTTP_BY_CODE):
-        lines.append(f'http_requests_total{{service="{SERVICE_NAME}",code="{code}"}} {_HTTP_BY_CODE[code]}')
-    lines.append(f'http_requests_total{{service="{SERVICE_NAME}",code="total"}} {_HTTP_TOTAL}')
+    with _LOCK:  # one consistent snapshot; another thread may add a code
+        by_code = dict(_HTTP_BY_CODE)
+        total, active, errors = _HTTP_TOTAL, _HTTP_ACTIVE, _HTTP_ERROR
+    for code in sorted(by_code):
+        lines.append(f'http_requests_total{{service="{SERVICE_NAME}",code="{code}"}} {by_code[code]}')
+    lines.append(f'http_requests_total{{service="{SERVICE_NAME}",code="total"}} {total}')
     lines += [
         "# HELP http_requests_active Requests currently in flight.",
         "# TYPE http_requests_active gauge",
-        f'http_requests_active{{service="{SERVICE_NAME}"}} {_HTTP_ACTIVE}',
+        f'http_requests_active{{service="{SERVICE_NAME}"}} {active}',
         "# HELP http_requests_errors_total HTTP 5xx responses.",
         "# TYPE http_requests_errors_total counter",
-        f'http_requests_errors_total{{service="{SERVICE_NAME}"}} {_HTTP_ERROR}',
+        f'http_requests_errors_total{{service="{SERVICE_NAME}"}} {errors}',
         "# HELP webui_service_healthy Liveness: 1 if the process is serving normally.",
         "# TYPE webui_service_healthy gauge",
         f'webui_service_healthy{{service="{SERVICE_NAME}"}} {1 if _PROCESS_HEALTHY else 0}',

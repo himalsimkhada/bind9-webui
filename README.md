@@ -16,7 +16,7 @@
 
 ### The API backend that powers your BIND9 management dashboard
 
-**A lightweight API service (one dependency: Flask)** that manages BIND9 (`named`) exactly like you do from the shell — zero rebuilding, zero reconfiguration, no database, ~32 MB RAM.
+**A lightweight API service (Flask + the waitress server, nothing else)** that manages BIND9 (`named`) exactly like you do from the shell — zero rebuilding, zero reconfiguration, no database, ~32 MB RAM.
 
 <!-- badges (static, no network lookups) -->
 ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
@@ -103,7 +103,7 @@ stays yours; the dashboard just makes it pleasant.
 | **rndc controls** | `reload`, `flush`, `stats`, `querylog` toggle. |
 | **Probes & metrics** | `/healthz`, `/readyz` for the facade's health checks and `/metrics` (Prometheus text) for the dashboard metrics tiles. |
 | **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
-| **Feather-light** | Flask + stdlib tools. No build step, no Node.js, no database — ~32 MB RAM. |
+| **Feather-light** | Flask (served by waitress) + stdlib tools. No build step, no Node.js, no database — ~32 MB RAM. |
 
 ---
 
@@ -272,6 +272,9 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 | `API_TOKEN` | *(empty = API refuses requests)* | Bearer token the webui portal sends; at least 32 characters. Paste the same value into the portal's Services page. |
 | `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a token on purpose (trusted networks only) |
 | `MAX_UPLOAD_MB` | `32` | Largest request body accepted (restore uploads); bigger ones get a 413 |
+| `BIND9_WEBUI_PORT` | `5000` | API listen port (inside the container; compose publishes it as `WEBUI_PORT`) |
+| `LISTEN_HOST` | `0.0.0.0` | Address the server listens on (`127.0.0.1` = this machine only) |
+| `THREADS` | `8` | Worker threads of the waitress server (one process; requests run in parallel) |
 | `RESTORE_MAX_MB` / `RESTORE_MAX_FILES` | `200` / `5000` | Limits on what a restore may unpack (gzip-bomb guard) |
 | `SERVICE_NAME` | `bind9-webui` | Label on exported metrics |
 
@@ -296,6 +299,7 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 - Restore writes go through the same validation gates BIND itself uses (`named-checkconf` / `named-checkzone`).
 - `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth.
 - No command runs through a shell; zone file paths are confined to the BIND directories (`BIND_CONF_DIR`, `ZONE_DIR`, `/var/cache/bind`, `/var/lib/bind`, `/var/named`), and zone names, restore archive names and `dig` arguments are validated.
+- Served by **waitress** (a production WSGI server), not Flask's development server. Changes run one at a time (a second save waits for the first, up to 60 s) so two edits to the same zone can't overwrite each other; reads run in parallel.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---

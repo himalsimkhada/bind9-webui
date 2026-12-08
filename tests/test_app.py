@@ -280,3 +280,86 @@ def test_record_delete_passes_expect_to_backend(client, monkeypatch):
                     "expect": {"name": "www", "type": "A", "value": "1.2.3.4"}}
     r = client.delete("/api/zone/example.com/record/1")  # old clients: no body
     assert r.status_code == 200 and seen["expect"] is None
+
+
+# ── Production server (waitress) ──────────────────────────────────────────
+
+def test_server_options_defaults(monkeypatch):
+    for var in ("LISTEN_HOST", "THREADS", "BIND9_WEBUI_PORT"):
+        monkeypatch.delenv(var, raising=False)
+    opts = a._server_options()
+    assert opts["host"] == "0.0.0.0"
+    assert opts["port"] == 5000
+    assert opts["threads"] == 8
+    assert opts["ident"] == ""
+    # Flask enforces the exact limit; waitress only stops far bigger bodies.
+    assert opts["max_request_body_size"] > a.app.config["MAX_CONTENT_LENGTH"]
+
+
+def test_server_options_from_env(monkeypatch):
+    monkeypatch.setenv("LISTEN_HOST", "127.0.0.1")
+    monkeypatch.setenv("THREADS", "3")
+    monkeypatch.setenv("BIND9_WEBUI_PORT", "9999")
+    opts = a._server_options()
+    assert (opts["host"], opts["port"], opts["threads"]) == ("127.0.0.1", 9999, 3)
+
+
+def test_server_options_ignore_bad_numbers(monkeypatch):
+    monkeypatch.setenv("THREADS", "lots")
+    monkeypatch.setenv("BIND9_WEBUI_PORT", "")
+    opts = a._server_options()
+    assert opts["threads"] == 8 and opts["port"] == 5000
+    monkeypatch.setenv("THREADS", "0")
+    assert a._server_options()["threads"] == 1
+
+
+def test_main_runs_waitress(monkeypatch):
+    import waitress
+    seen = {}
+    monkeypatch.setattr(waitress, "serve", lambda app, **kw: seen.update(app=app, **kw))
+    a.main()
+    assert seen["app"] is a.app
+    assert seen["threads"] >= 1
+
+
+# ── Write lock: one change at a time ──────────────────────────────────────
+
+def test_write_waits_for_the_lock_and_gives_up(client, monkeypatch):
+    _auth(client)
+    monkeypatch.setattr(a, "WRITE_LOCK_TIMEOUT", 0.05)
+    assert a._WRITE_LOCK.acquire(blocking=False)
+    try:
+        r = client.post("/api/control/flush")
+        assert r.status_code == 503
+        assert "Another change" in r.get_json()["error"]
+        assert client.get("/healthz").status_code == 200   # reads don't wait
+    finally:
+        a._WRITE_LOCK.release()
+
+
+def test_write_lock_released_after_each_request(client):
+    _auth(client)
+    client.post("/api/control/flush")
+    assert a._WRITE_LOCK.acquire(blocking=False)
+    a._WRITE_LOCK.release()
+
+
+def test_write_lock_released_after_an_error(client, monkeypatch):
+    _auth(client)
+    monkeypatch.setattr(a.app, "testing", False)  # turn the exception into a 500
+    def boom(*a_, **k):
+        raise ValueError("boom")
+    monkeypatch.setattr(a.bm, "flush_cache", boom)
+    r = client.post("/api/control/flush")
+    assert r.status_code >= 400  # failed, whether caught by the route or not
+    assert a._WRITE_LOCK.acquire(blocking=False)
+    a._WRITE_LOCK.release()
+
+
+def test_unauthenticated_writes_never_take_the_lock(client, monkeypatch):
+    monkeypatch.setattr(a, "WRITE_LOCK_TIMEOUT", 0.05)
+    assert a._WRITE_LOCK.acquire(blocking=False)
+    try:
+        assert client.post("/api/control/flush").status_code == 401
+    finally:
+        a._WRITE_LOCK.release()

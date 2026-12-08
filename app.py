@@ -3,9 +3,10 @@ import io
 import logging
 import os
 import re
+import threading
 import time
 
-from flask import Flask, jsonify, request, send_file, Response
+from flask import Flask, Response, g, jsonify, request, send_file
 import bind_manager as bm
 import metrics
 
@@ -119,6 +120,29 @@ def protect_endpoints():
         resp.headers["WWW-Authenticate"] = "Bearer"
         return resp, code
     return None
+
+
+# One change at a time: two saves editing the same file at once could lose
+# one of them. Reads still run in parallel. Registered after the auth check,
+# so unauthenticated requests never wait for (or hold) the lock.
+_WRITE_LOCK = threading.Lock()
+WRITE_LOCK_TIMEOUT = 60  # seconds a change waits for the one before it
+
+
+@app.before_request
+def serialize_writes():
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    if not _WRITE_LOCK.acquire(timeout=WRITE_LOCK_TIMEOUT):
+        return _err("Another change is still running; try again shortly", 503)
+    g.holds_write_lock = True
+    return None
+
+
+@app.teardown_request
+def release_write_lock(_exc):
+    if g.pop("holds_write_lock", False):
+        _WRITE_LOCK.release()
 
 
 @app.route("/")
@@ -469,5 +493,40 @@ def api_querylog():
         return _err(e)
 
 
+# ── Production server ───────────────────────────────────────────────────────
+# waitress: one process, several threads. One process on purpose: the write
+# lock and the request metrics live in memory, and separate worker
+# processes would each keep their own copy.
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        log.warning("Ignoring invalid %s=%r; using %s", name, os.environ.get(name), default)
+        return default
+
+
+def _server_options():
+    """waitress settings, from the environment."""
+    return {
+        "host": os.environ.get("LISTEN_HOST", "0.0.0.0"),
+        "port": _env_int("BIND9_WEBUI_PORT", 5000),
+        "threads": max(1, _env_int("THREADS", 8)),
+        # Refuse oversized bodies before buffering them all. The slack leaves
+        # the exact limit to Flask, which answers with a JSON error.
+        "max_request_body_size": app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024,
+        "ident": "",  # no "Server:" header
+    }
+
+
+def main():
+    from waitress import serve
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    opts = _server_options()
+    log.info("bind9-webui API listening on %s:%s (%s threads)", opts["host"], opts["port"], opts["threads"])
+    serve(app, **opts)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    main()

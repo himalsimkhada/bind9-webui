@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Token auth replaces the shared password.** The API no longer has a password login (`/api/login`, `/api/session` and `/api/logout` are gone). Every request except `/`, `/healthz` and `/readyz` must send `Authorization: Bearer <API_TOKEN>`; with no token (or one shorter than 32 characters) the API answers 503 unless `ALLOW_NO_AUTH=true`. `WEBUI_PASSWORD`, `SECRET_KEY` and `TRUSTED_PROXIES` are no longer used. **Upgrading:** re-run `install.sh` (it generates a token and prints it), then paste the token into this service on the webui portal's Services page (webui 2.0 or later).
 - Docker healthchecks now probe `/healthz` instead of `/api/session`.
 
+### Changed
+
+- **Production server:** the API runs on waitress (new dependency) instead of Flask's development server. `python app.py` still starts it; manual installs need `pip install -r requirements.txt` again. New settings: `LISTEN_HOST`, `THREADS`, `BIND9_WEBUI_PORT`.
+- Changes are serialized: a second write waits for the first (up to 60 s, then 503), so two edits to the same zone can't overwrite each other.
+
+### Fixed
+
+- `/metrics` could fail with "dictionary changed size during iteration" when requests with a new status code arrived while it was being rendered; request counters are now updated under a lock.
+
 ### Security
 
 - **rndc key no longer ships in the repo.** `install.sh` generates a unique key in `bind9-vol` and replaces the previously committed key on existing installs. Anyone running an older full-stack install should re-run `install.sh`.
