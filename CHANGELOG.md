@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Production server:** the API runs on waitress (new dependency) instead of Flask's development server. `python app.py` still starts it; manual installs need `pip install -r requirements.txt` again. New settings: `LISTEN_HOST`, `THREADS`, `BIND9_WEBUI_PORT`.
+- **Versioned API:** endpoints are served under `/api/v1/...`; the unversioned `/api/...` paths remain as an alias of v1. New `GET /api/v1/info` (behind the token) reports service, type, version (`2.0.0`), API version and capabilities.
 - Changes are serialized: a second write waits for the first (up to 60 s, then 503), so two edits to the same zone can't overwrite each other.
 
 ### Fixed

@@ -309,12 +309,17 @@ All container settings live in `.env` (see `.env.example`); bare-metal uses envi
 Every endpoint except `/`, `/healthz` and `/readyz` requires `Authorization: Bearer <API_TOKEN>`:
 
 ```bash
-curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:5000/api/zones
+curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:5000/api/v1/zones
 ```
+
+The API is versioned: the endpoints below are served under `/api/v1/...`
+(for example `/api/v1/zones`). The unversioned `/api/...` paths are an alias
+of v1, kept for existing scripts. `GET /api/v1/info` reports the service's
+version, API version and capabilities.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/auth/check` | Verify the token (the portal uses it) |
+| GET | `/api/info` | Service type, version, API version and capabilities (the portal checks it; also verifies the token) |
 | GET | `/api/status` | BIND9 server status (raw) |
 | GET | `/api/status/structured` | Server status (parsed key-value) |
 | GET | `/api/zones` | List all zones |

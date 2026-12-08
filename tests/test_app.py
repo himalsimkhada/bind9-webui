@@ -53,12 +53,37 @@ def test_bad_authorization_headers_are_rejected(client, header):
     assert client.get("/api/zones", headers={"Authorization": header}).status_code == 401
 
 
-def test_auth_check_endpoint(client):
-    assert client.get("/api/auth/check").status_code == 401
+def test_info_requires_token(client):
+    assert client.get("/api/v1/info").status_code == 401
+
+
+def test_info_describes_the_backend(client):
     _auth(client)
-    r = client.get("/api/auth/check")
-    assert r.status_code == 200
-    assert r.get_json()["data"] == {"auth": True, "service": "bind9-webui"}
+    d = client.get("/api/v1/info").get_json()["data"]
+    assert d["service"] == "bind9-webui"
+    assert d["type"] == "bind"
+    assert d["version"] == a.VERSION
+    assert d["api_version"] == 1 and d["api_versions"] == [1]
+    assert "zones" in d["capabilities"]
+
+
+def test_v1_prefix_reaches_the_same_routes(client, monkeypatch):
+    monkeypatch.setattr(a.bm, "get_zones", lambda *a_, **k: [])
+    _auth(client)
+    v1 = client.get("/api/v1/zones")
+    legacy = client.get("/api/zones")
+    assert v1.status_code == legacy.status_code == 200
+    assert v1.get_json() == legacy.get_json()
+
+
+def test_v1_prefix_keeps_the_token_gate(client):
+    assert client.get("/api/v1/zones").status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/api/v1x/info", "/api/v2/info", "/v1/api/info"])
+def test_only_the_exact_v1_prefix_is_rewritten(client, path):
+    _auth(client)
+    assert client.get(path).status_code == 404
 
 
 def test_password_login_is_gone(client):
