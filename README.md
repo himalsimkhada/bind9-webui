@@ -355,15 +355,36 @@ version, API version and capabilities.
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements-dev.txt   # app dependencies + pytest + ruff
 
 pytest                      # full suite, no BIND required (rndc binary faked)
+ruff check .                # lint (CI fails on findings)
+shellcheck -S warning install.sh tests/integration/*.sh
+tests/integration/run.sh  # install the full stack with install.sh, test against live BIND
+                          # (needs Docker; refuses to run where a real install exists)
 ```
 
 The suite covers token auth, backup/restore, dig, the add-zone wizard
 (preview + raw validation), config file CRUD, and the metrics/health probes.
-CI runs on GitHub Actions for every push and PR.
 
+**CI** (GitHub Actions, every push and PR) runs ruff and shellcheck, the test
+suite on Python 3.10, 3.12 and 3.13, and the integration test.
+
+**Dependencies** are pinned in `requirements.txt`, generated from
+`requirements.in` (`uv pip compile --python-version 3.10 requirements.in -o requirements.txt`).
+Dependabot opens weekly update PRs for Python packages, GitHub Actions and the
+Docker base image.
+
+### Releasing
+
+1. Set `VERSION` in `app.py` (e.g. `2.1.0`) and commit.
+2. Tag and push: `git tag -a v2.1.0 -m v2.1.0 && git push origin v2.1.0`.
+
+The *Release* workflow checks that the tag matches `VERSION`, runs CI, builds
+the image for `linux/amd64` and `linux/arm64`, pushes it to
+`ghcr.io/himalsimkhada/bind9-webui` as `2.1.0`, `2.1`, `2` and `latest`, and
+creates the GitHub release with generated notes. A tag like `v2.1.0-rc.1`
+publishes only that tag and marks the release as a pre-release.
 ---
 
 ## Project structure

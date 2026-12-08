@@ -25,7 +25,7 @@ def _env_flag(name):
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = _env_flag("ALLOW_NO_AUTH")
 MIN_TOKEN_LENGTH = 32
-VERSION = "2.0.0"
+VERSION = "2.0.0"  # the release workflow checks the git tag against this
 
 # Upload limit (backups for restore). Larger requests get a 413.
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024

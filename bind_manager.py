@@ -99,9 +99,9 @@ def _run(cmd, check=False):
             cmd, capture_output=True, text=True, timeout=RNDCTIMEOUT
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("Command timed out")
+        raise RuntimeError("Command timed out") from None
     except FileNotFoundError:
-        raise RuntimeError(f"Command not found: {cmd[0]}")
+        raise RuntimeError(f"Command not found: {cmd[0]}") from None
     if check and r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or f"Command failed: {cmd[0]}")
     return r.stdout.strip(), r.stderr.strip(), r.returncode
@@ -608,7 +608,7 @@ def _clean_records(records):
             try:
                 ttl = int(ttl)
             except (TypeError, ValueError):
-                raise RuntimeError(f"Record {i + 1}: TTL must be a number")
+                raise RuntimeError(f"Record {i + 1}: TTL must be a number") from None
             if not 0 <= ttl <= 2147483647:
                 raise RuntimeError(f"Record {i + 1}: TTL out of range")
         clean.append({"name": name, "type": rtype, "value": value, "ttl": ttl})

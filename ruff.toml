@@ -1,0 +1,11 @@
+# Lint settings used by CI (`ruff check .`). Aimed at real bugs, not style.
+target-version = "py310"
+line-length = 120
+extend-exclude = ["venv"]
+
+[lint]
+# pyflakes, pycodestyle errors/warnings, bugbear
+select = ["F", "E", "W", "B"]
+ignore = [
+  "E501",  # long lines: messages and test data read better unwrapped
+]

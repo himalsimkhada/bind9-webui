@@ -1,0 +1,4 @@
+# Direct dependencies. Edit this file, then regenerate the pinned list:
+#   uv pip compile --python-version 3.10 requirements.in -o requirements.txt
+flask>=3.0
+waitress>=3.0

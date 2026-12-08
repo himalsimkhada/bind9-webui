@@ -1,6 +1,5 @@
 """Tests for the Flask app: token auth and the API surfaces."""
 import io
-import json
 import os
 import sys
 

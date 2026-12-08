@@ -18,7 +18,6 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/himalsimkhada/bind9-webui.git"
 RAW_BASE="https://raw.githubusercontent.com/himalsimkhada/bind9-webui/main"
 WEBUI_REPO_URL="https://github.com/himalsimkhada/webui.git"
 WEBUI_PORT="${WEBUI_PORT:-8080}"
@@ -35,9 +34,9 @@ else
 fi
 
 info()  { printf '%s\n' "${C_BOLD}==>${C_RESET} $*"; }
-ok()    { printf '%s%s%s\n' "${C_GREEN}    $*${C_RESET}"; }
-warn()  { printf '%s%s%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
-die()   { printf '%s%s%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
+ok()    { printf '%s\n' "${C_GREEN}    $*${C_RESET}"; }
+warn()  { printf '%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
+die()   { printf '%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
 
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
@@ -62,6 +61,7 @@ read_input() {
     return 0
   fi
   if have_tty; then
+    # shellcheck disable=SC2229  # reads into the variable named by $var
     read -r -p "$prompt" "$var" < /dev/tty
     return 0
   fi
@@ -308,7 +308,7 @@ add_logging_channel() {
   # Adds a file channel + default category so the Logs tab has content.
   local dir; dir="$(bind_conf_dir)"
   local conf="$dir/named.conf.options"
-  local logfile="$(bind_log_dir)/named.log"
+  local logfile; logfile="$(bind_log_dir)/named.log"
   local marker="# BIND9-WEBUI-LOGGING"
   if [ ! -f "$conf" ]; then
     conf="$dir/named.conf"

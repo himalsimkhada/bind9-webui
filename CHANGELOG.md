@@ -4,12 +4,13 @@ All notable changes to bind9-webui will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-08
 
 ### Breaking
 
 - **Token auth replaces the shared password.** The API no longer has a password login (`/api/login`, `/api/session` and `/api/logout` are gone). Every request except `/`, `/healthz` and `/readyz` must send `Authorization: Bearer <API_TOKEN>`; with no token (or one shorter than 32 characters) the API answers 503 unless `ALLOW_NO_AUTH=true`. `WEBUI_PASSWORD`, `SECRET_KEY` and `TRUSTED_PROXIES` are no longer used. **Upgrading:** re-run `install.sh` (it generates a token and prints it), then paste the token into this service on the webui portal's Services page (webui 2.0 or later).
 - Docker healthchecks now probe `/healthz` instead of `/api/session`.
+- **New image name:** `ghcr.io/himalsimkhada/bind9-webui` (was `ghcr.io/himalsimkhada/webui/bind9-webui`). The compose files use the `:2` tag, which follows 2.x releases; set `BIND9_WEBUI_IMAGE` to pin a release. v1 images stay at the old name.
 
 ### Changed
 
@@ -17,9 +18,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Versioned API:** endpoints are served under `/api/v1/...`; the unversioned `/api/...` paths remain as an alias of v1. New `GET /api/v1/info` (behind the token) reports service, type, version (`2.0.0`), API version and capabilities.
 - Changes are serialized: a second write waits for the first (up to 60 s, then 503), so two edits to the same zone can't overwrite each other.
 
+- **Release pipeline:** pushing a `vX.Y.Z` tag that matches `VERSION` in `app.py` runs CI, publishes the image for amd64 and arm64 (`X.Y.Z`, `X.Y`, `X`, `latest`) and creates the GitHub release.
+- **CI:** ruff and shellcheck now fail the build; tests run on Python 3.10, 3.12 and 3.13; an integration test installs the full stack with `install.sh` and checks zones and records against the live BIND.
+- Dependencies are pinned (`requirements.in` -> `requirements.txt`); Dependabot proposes weekly updates.
+
 ### Fixed
 
 - `/metrics` could fail with "dictionary changed size during iteration" when requests with a new status code arrived while it was being rendered; request counters are now updated under a lock.
+
+## [1.0.0] - 2026-12-01
 
 ### Security
 

@@ -35,7 +35,9 @@ services:
     # command: ["-4"]
 
   webui:
-    image: ghcr.io/himalsimkhada/webui/bind9-webui:latest
+    # Image tag :2 follows 2.x releases (fixes, never a breaking 3.0). Pin a
+    # release with e.g. BIND9_WEBUI_IMAGE=ghcr.io/himalsimkhada/bind9-webui:2.0.0 in .env.
+    image: ${BIND9_WEBUI_IMAGE:-ghcr.io/himalsimkhada/bind9-webui:2}
     # build: .   # optional: build the image from this repo instead of pulling
     container_name: bind9-webui
     restart: unless-stopped
