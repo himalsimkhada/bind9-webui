@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [2.1.0] - 2026-12-08
 
+### Fixed
+
+- **Fresh full-stack installs:** the BIND container restarted in a loop with an empty log. The new `bind-logs` volume belonged to root, so `named` (running as `bind`) could not open its log file. `install.sh` now gives the volume to `bind` on every run; re-run it to repair an affected install.
+
 ### Added
 
 - Changes are logged with the portal user who made them (`POST /api/zone -> 200 by alice`). webui 2.1 sends the user in `X-Webui-User`; it is informational, the API token is still the authentication.

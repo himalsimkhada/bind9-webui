@@ -433,6 +433,13 @@ seed_bind_volume() {
   fi
   # The compose file declares bind-logs as external, so it must exist first.
   docker volume inspect bind-logs >/dev/null 2>&1 || docker volume create bind-logs >/dev/null
+  # named runs as user bind and logs to /var/log/bind/named.log. A new volume
+  # is owned by root, and named exits (restart loop, empty docker logs) when
+  # it can't open its log file. Fix ownership on every run, so volumes made
+  # by older releases are repaired too.
+  docker run --rm --entrypoint sh -v bind-logs:/var/log/bind \
+    internetsystemsconsortium/bind9:9.18 -c \
+    'chown bind:bind /var/log/bind 2>/dev/null || chown 53:53 /var/log/bind; chmod 750 /var/log/bind'
   harden_bind_volume
 }
 
